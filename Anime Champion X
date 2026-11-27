@@ -254,6 +254,10 @@ local CFG = {
     autoAbilities = true,
     respectFocus = true,
     lockTarget = true,
+    waitHpRecover = false,
+    hpSafeTeleport = true,
+    hpPausePct = 20,
+    hpRecoverPct = 90,
     teleportToMobs = false,
     teleportRange = 20,
     autoCollect = true,
@@ -273,6 +277,8 @@ local CFG = {
     shopQty = 1,
     autoRaidVote = true,
     autoRetryRaid = false,
+    chestPriority = true,
+    chestRetryDelay = 4,
     killReinforcementPhone = true,
     bossTarget = "alien",
     autoBoss = false,
@@ -323,6 +329,12 @@ local bot = {
     phones = 0,
     phonePresent = false,
     phoneSid = false,
+    hpWait = false,
+    hpRetreated = false,
+    hpSavedTarget = nil,
+    hpSavedPos = nil,
+    hpPercent = 100,
+    lastHp = 0,
     phoneOrderedFor = nil,
     prompts = 0,
     targetName = "-",
@@ -347,6 +359,7 @@ local bot = {
     lastDismantle = 0,
     lastClaim = 0,
     lastRetry = 0,
+    chestWaitUntil = 0,
     lastPhone = 0,
     lastPrompt = 0,
     lastWorldCheck = 0,
@@ -592,7 +605,7 @@ local statusLabel, actionLabel, questLabel, summonLabel, traitLabel
 local raidLabels = {}
 local shopLabels = {}
 local ascendLabel, feedLabel, bossLabel, equipLabel, webhookLabel
-local chestLabel, dismantleLabel, claimsLabel
+local chestLabel, dismantleLabel, claimsLabel, hpLabel
 
 local function updateStatus()
     if not statusLabel or not actionLabel then
@@ -642,7 +655,9 @@ local function updateStatus()
                 .. " | Sid: " .. tostring(bot.phoneSid and "ok" or "nil")
                 .. " | Prompts: " .. bot.prompts
                 .. " | Broken: " .. bot.phones
-                .. " | Starts: " .. bot.raids)
+                .. " | Chest first: " .. tostring(CFG.chestPriority)
+.. " | Opened: " .. bot.chests
+.. " | Starts: " .. bot.raids)
         end
     end
 
@@ -668,6 +683,11 @@ local function updateStatus()
             .. " | Every: " .. CFG.webhookMinutes .. " min"
             .. " | Session: " .. sessionUptime()
             .. " | Sent: " .. bot.webhooks)
+    end
+
+    if hpLabel then
+        hpLabel:SetText("Team HP: " .. math.floor(bot.hpPercent) .. "% | Waiting: " .. tostring(bot.hpWait)
+            .. " | Pause at " .. CFG.hpPausePct .. "% | Resume at " .. CFG.hpRecoverPct .. "%")
     end
 
     if chestLabel then
@@ -968,7 +988,22 @@ local function doRaidTick(base)
     local resultsOpen = Fusion.peek(ClientMatchResultsService.HasMatchResults)
         or Fusion.peek(ClientMatchResultsService.IsOpen)
 
+    if not resultsOpen then
+        bot.chestWaitUntil = 0
+    end
+
     if resultsOpen then
+        if CFG.chestPriority then
+            local opened = openChests()
+            if opened > 0 then
+                bot.chestWaitUntil = os.clock() + CFG.chestRetryDelay
+                return
+            end
+            if os.clock() < bot.chestWaitUntil then
+                return
+            end
+        end
+
         if CFG.autoRetryRaid and os.clock() - bot.lastRetry >= 5 then
             bot.lastRetry = os.clock()
             local ok = pcall(function()
@@ -1453,6 +1488,7 @@ end
 local function openChests()
     local items = Fusion.peek(ClientDataService.Fusion.Items) or {}
     local myId = tostring(Players.LocalPlayer.UserId)
+    local attempted = 0
 
     for _, obj in ipairs(workspace:GetDescendants()) do
         if obj:IsA("Model") or obj:IsA("BasePart") then
@@ -1470,12 +1506,15 @@ local function openChests()
                         end)
                         if ok then
                             bot.chests += 1
+                            attempted += 1
                         end
                     end
                 end
             end
         end
     end
+
+    return attempted
 end
 
 local function doDismantle()
@@ -1698,6 +1737,43 @@ local function clickPhone()
     return false
 end
 
+local function lowestTeamHpPercent()
+    local me = localPlayerEntity()
+    local pack = me and Packs.ownedPack(me)
+    if not pack then
+        return 100
+    end
+
+    local lowest = 100
+    for _, member in ipairs(Packs.members(pack)) do
+        if not world:get(member, Components.Player) then
+            local hp = world:get(member, Components.CurrentHealth)
+            local max = world:get(member, Components.MaxHealth)
+            if hp and max and max > 0 then
+                local percent = math.clamp(hp / max * 100, 0, 100)
+                if percent < lowest then
+                    lowest = percent
+                end
+            end
+        end
+    end
+    return lowest
+end
+
+local function safeSpotPosition()
+    local folder = ReplicatedStorage:FindFirstChild("HubWarpSpots")
+    local worldFolder = folder and folder:FindFirstChild(currentWorld())
+    local spawn = worldFolder and worldFolder:FindFirstChild("WorldSpawn")
+    local marker = spawn and spawn:GetAttribute("Marker")
+    if typeof(marker) == "Vector3" then
+        return marker + Vector3.new(0, 3, 0)
+    end
+
+    local character = Players.LocalPlayer.Character
+    local hrp = character and character:FindFirstChild("HumanoidRootPart")
+    return hrp and hrp.Position + Vector3.new(0, 3, 0) or nil
+end
+
 local function step()
     local now = os.clock()
 
@@ -1761,7 +1837,54 @@ local function step()
         end
     end
 
-    if CFG.autoAttack and now - bot.lastAttack >= CFG.tick then
+    if now - bot.lastHp >= 0.5 then
+        bot.lastHp = now
+        bot.hpPercent = lowestTeamHpPercent()
+        local mapFarm = Fusion.peek(UIGlobals.GamemodeId) == "overworld"
+            and not raidActiveBase()
+
+        if CFG.waitHpRecover and mapFarm then
+            local pauseAt = math.clamp(CFG.hpPausePct, 10, 50)
+            local resumeAt = math.clamp(CFG.hpRecoverPct, pauseAt + 5, 100)
+
+            if not bot.hpWait then
+                if bot.hpPercent <= pauseAt then
+                    bot.hpWait = true
+                    bot.hpSavedTarget = bot.targetPack
+                    bot.targetPack = nil
+                    if not bot.hpRetreated then
+                        bot.hpRetreated = true
+                        pcall(function()
+                            Network.RetreatUnits:FireServer()
+                        end)
+                    end
+                    if CFG.hpSafeTeleport then
+                        local spot = safeSpotPosition()
+                        if spot then
+                            local character = Players.LocalPlayer.Character
+                            local hrp = character and character:FindFirstChild("HumanoidRootPart")
+                            if hrp then
+                                pcall(function()
+                                    hrp.CFrame = CFrame.new(spot)
+                                end)
+                            end
+                        end
+                    end
+                end
+            elseif bot.hpPercent >= resumeAt then
+                bot.hpWait = false
+                bot.hpRetreated = false
+                bot.targetPack = bot.hpSavedTarget
+                bot.hpSavedTarget = nil
+            end
+        else
+            bot.hpWait = false
+            bot.hpRetreated = false
+            bot.hpSavedTarget = nil
+        end
+    end
+
+    if CFG.autoAttack and not bot.hpWait and now - bot.lastAttack >= CFG.tick then
         bot.lastAttack = now
         local summaries = Packs.activeSummaries()
         local pack, info
@@ -1964,13 +2087,6 @@ local FarmLeft = Tabs.Farm:AddGroupbox({
     IconName = "boxes",
 })
 
-local FarmRight = Tabs.Farm:AddGroupbox({
-    Side = "Right",
-    Name = "Status",
-    Description = "live farm state",
-    IconName = "boxes",
-})
-
 FarmLeft:AddDropdown("MapDropdown", {
     Values = MAP_IDS,
     Default = 1,
@@ -2058,6 +2174,57 @@ FarmLeft:AddToggle("LockTargetToggle", {
     end,
 })
 
+local HpBox = Tabs.Farm:AddGroupbox({
+    Side = "Right",
+    Name = "HP Recovery",
+    Description = "wait before attacking",
+    IconName = "heart-pulse",
+})
+
+HpBox:AddToggle("WaitHpToggle", {
+    Text = "Wait HP Recovered",
+    Default = false,
+    Tooltip = "Stops attacking until every champion recovers above the HP target.",
+    Callback = function(value)
+        CFG.waitHpRecover = value
+        bot.hpWait = false
+        bot.hpRetreated = false
+    end,
+})
+
+HpBox:AddToggle("HpSafeTeleportToggle", {
+    Text = "Retreat to Safe Zone",
+    Default = true,
+    Tooltip = "Teleports to the world spawn while healing so enemies stop hitting your team.",
+    Callback = function(value)
+        CFG.hpSafeTeleport = value
+    end,
+})
+
+HpBox:AddSlider("HpPauseSlider", {
+    Text = "Pause below (%)",
+    Default = 20,
+    Min = 10,
+    Max = 50,
+    Rounding = 0,
+    Tooltip = "Lowest HP your champions reach before the farm stops.",
+    Callback = function(value)
+        CFG.hpPausePct = math.floor(value)
+    end,
+})
+
+HpBox:AddSlider("HpRecoverSlider", {
+    Text = "Resume at (%)",
+    Default = 90,
+    Min = 50,
+    Max = 100,
+    Rounding = 0,
+    Tooltip = "HP required to start attacking again.",
+    Callback = function(value)
+        CFG.hpRecoverPct = math.floor(value)
+    end,
+})
+
 FarmLeft:AddToggle("TeleportToMobsToggle", {
     Text = "Teleport to Mobs",
     Default = false,
@@ -2103,14 +2270,7 @@ FarmLeft:AddDivider()
 
 statusLabel = FarmLeft:AddLabel("Map: All Maps | Enemies: all | Live packs: 0", true, "FarmStatus")
 actionLabel = FarmLeft:AddLabel("Target: - | Attacks: 0 | Casts: 0 | Drops: 0", true, "FarmAction")
-
-FarmRight:AddButton({
-    Text = "Refresh state",
-    Func = function()
-        updateStatus()
-        Library:Notify({ Title = "Refreshed", Description = "Farm state updated.", Time = 2 })
-    end,
-})
+hpLabel = HpBox:AddLabel("Team HP: 100% | Waiting: false | Pause at 20% | Resume at 90%", true, "HpStatus")
 
 local InfoGroup = Tabs.Info:AddGroupbox({
     Side = "Left",
@@ -2557,6 +2717,15 @@ for _, base in ipairs(RAID_BASES) do
         Func = function()
             doRaidTick(base)
             updateStatus()
+        end,
+    })
+
+    left:AddToggle("ChestPriority_" .. base, {
+        Text = "Chest Before Retry",
+        Default = true,
+        Tooltip = "Opens raid chests first, then waits before voting Retry.",
+        Callback = function(value)
+            CFG.chestPriority = value
         end,
     })
 
