@@ -273,6 +273,7 @@ local CFG = {
     shopQty = 1,
     autoRaidVote = true,
     autoRetryRaid = false,
+    killReinforcementPhone = true,
     bossTarget = "alien",
     autoBoss = false,
     autoEquipBest = false,
@@ -319,6 +320,11 @@ local bot = {
     dismantles = 0,
     claims = 0,
     retries = 0,
+    phones = 0,
+    phonePresent = false,
+    phoneSid = false,
+    phoneOrderedFor = nil,
+    prompts = 0,
     targetName = "-",
     livePacks = 0,
     lastAttack = 0,
@@ -341,6 +347,8 @@ local bot = {
     lastDismantle = 0,
     lastClaim = 0,
     lastRetry = 0,
+    lastPhone = 0,
+    lastPrompt = 0,
     lastWorldCheck = 0,
     lastStatus = 0,
 }
@@ -388,6 +396,10 @@ local function localPivot()
 end
 
 local RAID_BASES = { "marines", "curse_city" }
+local SHOP_IDS = { "GoldMerchant", "RaidMerchant", "ShardMerchant" }
+local liveReinforcementPhone
+local sessionUptime
+local currentWorld
 local raidActiveBase
 
 local function matchesFilter(pack, info)
@@ -437,11 +449,22 @@ end
 
 -- Click-equivalent wire call used by ClientUnitOrderService.submitOrder.
 local function attackPack(pack, info)
-    if not Packs.isLivePack(pack) or not Packs.hasActiveMember(pack) then
+    local phoneEntity = activeObjective and activeObjective.phoneEntity
+    if not phoneEntity and (not Packs.isLivePack(pack) or not Packs.hasActiveMember(pack)) then
         return false
     end
 
-    local sid = replicator:get_server_entity(pack)
+    local sid = phoneEntity and replicator:get_server_entity(phoneEntity) or nil
+    bot.phoneSid = sid ~= nil
+    if not sid and phoneEntity then
+        pcall(function()
+            Network.EngagePack:FireServer(phoneEntity)
+        end)
+    end
+    if not sid then
+        sid = replicator:get_server_entity(pack)
+    end
+    bot.phoneSid = sid ~= nil
     if not sid then
         return false
     end
@@ -455,6 +478,9 @@ local function attackPack(pack, info)
 
     local member = info.members[1]
     bot.targetName = (member and world:get(member, Components.DisplayName)) or "?"
+    if member and world:get(member, Components.Character) == "marine_phone" then
+        bot.phones += 1
+    end
     bot.attacks += 1
     return true
 end
@@ -463,7 +489,8 @@ local function targetStillValid(pack, info)
     if not pack or not info then
         return false
     end
-    if not Packs.isLivePack(pack) or not Packs.hasActiveMember(pack) then
+    local phoneEntity = activeObjective and activeObjective.phoneEntity
+    if not phoneEntity and (not Packs.isLivePack(pack) or not Packs.hasActiveMember(pack)) then
         return false
     end
     if not matchesFilter(pack, info) then
@@ -471,13 +498,30 @@ local function targetStillValid(pack, info)
     end
 
     local pos = localPivot()
-    local me = localPlayerEntity()
-    local member = info.members[1]
-    if not (pos and me and member and info.centroid) then
+    if not pos then
         return false
     end
-    if not TeamUtils.areEntitiesHostile(me, member) then
-        return false
+
+    if phoneEntity then
+        local isPhone = false
+        for _, member in ipairs(info.members or {}) do
+            if world:get(member, Components.Character) == "marine_phone" then
+                isPhone = true
+                break
+            end
+        end
+        if not isPhone then
+            return false
+        end
+    else
+        local me = localPlayerEntity()
+        local member = info.members[1]
+        if not (me and member and info.centroid) then
+            return false
+        end
+        if not TeamUtils.areEntitiesHostile(me, member) then
+            return false
+        end
     end
 
     local dx = info.centroid.X - pos.X
@@ -487,12 +531,17 @@ local function targetStillValid(pack, info)
 end
 
 local function nearestHostile(summaries)
+    if activeObjective and activeObjective.enemyId == "marine_phone" then
+        return liveReinforcementPhone()
+    end
+
     local me, pos = localPlayerEntity(), localPivot()
     if not (me and pos) then
         return nil, nil
     end
 
-    local focus = CFG.respectFocus and HostileFocus.resolve() or nil
+    local focus = (CFG.respectFocus and not (activeObjective and activeObjective.ignoreFocus))
+        and HostileFocus.resolve() or nil
     local limit = CFG.teleportToMobs and math.huge or CombatConfig.ATTACK_ORDER.MAX_DISTANCE
     local best, bestInfo, bestDist = nil, nil, limit
 
@@ -589,6 +638,10 @@ local function updateStatus()
                 .. " | Results: " .. tostring(results and true or false)
                 .. " | Retry: " .. tostring(CFG.autoRetryRaid)
                 .. " (x" .. bot.retries .. ")"
+                .. " | Phone: " .. tostring(bot.phonePresent and "found" or "none")
+                .. " | Sid: " .. tostring(bot.phoneSid and "ok" or "nil")
+                .. " | Prompts: " .. bot.prompts
+                .. " | Broken: " .. bot.phones
                 .. " | Starts: " .. bot.raids)
         end
     end
@@ -968,8 +1021,6 @@ local function doRaidTick(base)
     bot.raids += 1
 end
 
-local SHOP_IDS = { "GoldMerchant", "RaidMerchant", "ShardMerchant" }
-
 local function doShopTick()
     local items = Fusion.peek(ClientDataService.Fusion.Items) or {}
     local cleared = Fusion.peek(ClientDataService.Fusion.ClearedBosses) or {}
@@ -1014,7 +1065,7 @@ local function doShopTick()
     end
 end
 
-local function currentWorld()
+currentWorld = function()
     return Players.LocalPlayer:GetAttribute("OverworldWorldId")
 end
 
@@ -1224,7 +1275,7 @@ local function itemIconUrl(itemId)
     return iconUrl(assetId) or LUNAR_ICON
 end
 
-local function sessionUptime()
+sessionUptime = function()
     local seconds = os.time() - sessionStart
     if seconds < 0 then seconds = 0 end
     return string.format("%02d:%02d:%02d", seconds // 3600, seconds % 3600 // 60, seconds % 60)
@@ -1523,6 +1574,130 @@ chooseBoon = function()
     return "second_wind"
 end
 
+liveReinforcementPhone = function()
+    for entity, characterId in world:query(Components.Character) do
+        if characterId == "marine_phone" then
+            local pack = Packs.packOf(entity)
+            if pack and Packs.isLivePack(pack) and Packs.hasActiveMember(pack) then
+                local info = Packs.activeSummaries()[pack]
+                if not info then
+                    local members = Packs.members(pack)
+                    local position = members[1] and world:get(members[1], Components.Position)
+                    if position then
+                        info = { members = members, centroid = position }
+                    end
+                end
+                if info then
+                    local targetEntity = entity
+                    if Components.Targetable and Components.Team then
+                        for candidate in world:query(Components.Targetable):with(Components.Team) do
+                            if Packs.packOf(candidate) == pack then
+                                targetEntity = candidate
+                                break
+                            end
+                        end
+                    end
+                    return pack, info, targetEntity
+                end
+            end
+
+            local position = world:get(entity, Components.Position)
+            if position then
+                return entity, { members = { entity }, centroid = position }, entity
+            end
+        end
+    end
+    return nil, nil, nil
+end
+
+local function firePhonePrompt()
+    local pack, info, entity = liveReinforcementPhone()
+    if not entity then
+        return false
+    end
+
+    local function tryPrompt(object)
+        if not object:IsA("ProximityPrompt") then
+            return false
+        end
+        local action = tostring(object.ActionText or "")
+        local label = tostring(object.ObjectText or "")
+        if action ~= "ATTACK" and not label:lower():find("phone") then
+            return false
+        end
+        local ok = pcall(function()
+            fireproximityprompt(object)
+        end)
+        if ok then
+            bot.prompts += 1
+            return true
+        end
+        return false
+    end
+
+    local model = world:get(entity, Components.CharacterModel)
+    if typeof(model) == "Instance" then
+        for _, object in ipairs(model:GetDescendants()) do
+            if tryPrompt(object) then
+                return true
+            end
+        end
+    end
+
+    local center = info and info.centroid
+    if center then
+        for _, object in ipairs(workspace:GetDescendants()) do
+            local parent = object.Parent
+            local pos = parent and parent:IsA("BasePart") and parent.Position or nil
+            if pos and (pos - center).Magnitude <= 20 and tryPrompt(object) then
+                return true
+            end
+        end
+    end
+
+    return false
+end
+
+local function clickPhone()
+    local _, info, entity = liveReinforcementPhone()
+    if not entity or not info then
+        return false
+    end
+
+    local camera = workspace.CurrentCamera
+    if not camera then
+        return false
+    end
+
+    local target = info.centroid
+    local model = world:get(entity, Components.CharacterModel)
+    if typeof(model) == "Instance" then
+        local ok, pivot = pcall(function()
+            return model:IsA("Model") and model:GetPivot() or model.CFrame
+        end)
+        if ok and pivot then
+            target = pivot.Position
+        end
+    end
+
+    local screen = camera:WorldToScreenPoint(target)
+    if screen.Z <= 0 then
+        return false
+    end
+
+    if type(mousemoveabs) == "function" and type(mouse1click) == "function" then
+        local ok = pcall(function()
+            mousemoveabs(screen.X, screen.Y)
+            mouse1click()
+        end)
+        if ok then
+            bot.prompts += 1
+            return true
+        end
+    end
+    return false
+end
+
 local function step()
     local now = os.clock()
 
@@ -1530,6 +1705,50 @@ local function step()
         bot.lastObjective = now
         activeObjective = (CFG.autoAcceptQuests and CFG.autoQuestTargeting and not raidActiveBase())
             and objectiveTarget(currentUnmetObjective()) or nil
+    end
+
+    if now - bot.lastPhone >= 0.5 then
+        bot.lastPhone = now
+        bot.phonePresent = false
+        if CFG.killReinforcementPhone
+            and Fusion.peek(UIGlobals.GamemodeId) == "raid" then
+            local _, _, phoneEntity = liveReinforcementPhone()
+            bot.phonePresent = phoneEntity ~= nil
+            bot.phoneEntity = phoneEntity
+
+            if not bot.phonePresent then
+                bot.phoneOrderedFor = nil
+            elseif bot.phoneEntity ~= bot.phoneOrderedFor then
+                -- One order per phone. Repeated clicks toggle between
+                -- EngagePack and RetreatUnits in the game's click handler.
+                bot.targetPack = nil
+                local ordered = clickPhone()
+                if not ordered then
+                    ordered = firePhonePrompt()
+                end
+                local phonePack = liveReinforcementPhone()
+                if phonePack then
+                    local sid = replicator:get_server_entity(phonePack)
+                    if sid then
+                        pcall(function()
+                            Network.EngagePack:FireServer(sid)
+                        end)
+                        ordered = true
+                    end
+                end
+                if ordered then
+                    bot.phoneOrderedFor = bot.phoneEntity
+                end
+            end
+        end
+    end
+
+    if bot.phonePresent then
+        activeObjective = {
+            enemyId = "marine_phone",
+            ignoreFocus = true,
+            phoneEntity = bot.phoneEntity,
+        }
     end
 
     if CFG.map ~= "all" and not raidActiveBase() and not activeObjective
@@ -2347,6 +2566,15 @@ for _, base in ipairs(RAID_BASES) do
         Tooltip = "Votes Retry automatically when the results screen appears.",
         Callback = function(value)
             CFG.autoRetryRaid = value
+        end,
+    })
+
+    left:AddToggle("KillPhone_" .. base, {
+        Text = "Destroy Reinforcement Phone",
+        Default = true,
+        Tooltip = "Marines raid only: focuses the Marine Phone that calls extra enemies.",
+        Callback = function(value)
+            CFG.killReinforcementPhone = value
         end,
     })
 
