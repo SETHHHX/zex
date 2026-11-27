@@ -218,6 +218,8 @@ local ChampionFeedConfig = require(ReplicatedStorage.Config.ChampionFeedConfig)
 local RarityConfig = require(ReplicatedStorage.Config.RarityConfig)
 local AutoDismantleRules = require(ReplicatedStorage.Shared.AutoDismantle)
 local ChestClaimants = require(ReplicatedStorage.Shared.ChestClaimants)
+local UIGlobals = require(ReplicatedStorage.Client.services.ClientUIService.UIGlobals)
+local ClientMatchResultsService = require(ReplicatedStorage.Client.services.ClientMatchResultsService)
 
 local function ownedChampionUids()
     local list = {}
@@ -270,6 +272,7 @@ local CFG = {
     shopOffer = { GoldMerchant = 1, RaidMerchant = 1, ShardMerchant = 1 },
     shopQty = 1,
     autoRaidVote = true,
+    autoRetryRaid = false,
     bossTarget = "alien",
     autoBoss = false,
     autoEquipBest = false,
@@ -315,6 +318,7 @@ local bot = {
     chests = 0,
     dismantles = 0,
     claims = 0,
+    retries = 0,
     targetName = "-",
     livePacks = 0,
     lastAttack = 0,
@@ -336,6 +340,7 @@ local bot = {
     lastChest = 0,
     lastDismantle = 0,
     lastClaim = 0,
+    lastRetry = 0,
     lastWorldCheck = 0,
     lastStatus = 0,
 }
@@ -569,11 +574,22 @@ local function updateStatus()
         summonLabel:SetText("Pulls: " .. bot.summons .. " | Banner: " .. CFG.banner .. " | Count: " .. CFG.pullCount)
     end
     local inLobby = Fusion.peek(ClientLobbyService.CurrentLobby) ~= nil
-    local intermission = ReplicatedStorage:GetAttribute("RaidIntermission") and true or false
+    local gamemode = tostring(Fusion.peek(UIGlobals.GamemodeId) or "none")
+    local intermission = Fusion.peek(UIGlobals.RaidIntermission) and true or false
+    local results = Fusion.peek(ClientMatchResultsService.HasMatchResults)
+        or Fusion.peek(ClientMatchResultsService.IsOpen)
     for _, base in ipairs(RAID_BASES) do
         local label = raidLabels[base]
         if label then
-            label:SetText("Tier " .. (CFG.raidTiers[base] or 1) .. " | Enabled: " .. tostring(CFG.raidEnabled[base]) .. " | In lobby: " .. tostring(inLobby) .. " | Intermission: " .. tostring(intermission) .. " | Starts: " .. bot.raids)
+            label:SetText("Tier " .. (CFG.raidTiers[base] or 1)
+                .. " | Enabled: " .. tostring(CFG.raidEnabled[base])
+                .. " | Mode: " .. gamemode
+                .. " | Lobby: " .. tostring(inLobby)
+                .. " | Intermission: " .. tostring(intermission)
+                .. " | Results: " .. tostring(results and true or false)
+                .. " | Retry: " .. tostring(CFG.autoRetryRaid)
+                .. " (x" .. bot.retries .. ")"
+                .. " | Starts: " .. bot.raids)
         end
     end
 
@@ -895,34 +911,61 @@ local function doRaidTick(base)
         return
     end
 
-    local tier = CFG.raidTiers[base] or 1
-    local lobby = Fusion.peek(ClientLobbyService.CurrentLobby)
+    local gamemode = Fusion.peek(UIGlobals.GamemodeId)
+    local resultsOpen = Fusion.peek(ClientMatchResultsService.HasMatchResults)
+        or Fusion.peek(ClientMatchResultsService.IsOpen)
 
-    if not lobby then
-        pcall(function()
-            Network.Lobby_SetChosenChallenge:FireServer(base, tier)
-        end)
-        task.defer(function()
-            pcall(function()
-                Network.Lobby_SetReady:FireServer(true, nil)
+    if resultsOpen then
+        if CFG.autoRetryRaid and os.clock() - bot.lastRetry >= 5 then
+            bot.lastRetry = os.clock()
+            local ok = pcall(function()
+                Network.MatchResults_SetVote:FireServer("retry", nil)
             end)
-        end)
-        bot.raids += 1
+            if ok then
+                bot.retries += 1
+            end
+        end
         return
     end
 
-    if ReplicatedStorage:GetAttribute("RaidIntermission") then
-        if CFG.autoRaidVote then
-            local chosen = CFG.raidCards[base] or "Auto"
-            local card = chosen == "Auto" and chooseBoon() or chosen
+    if gamemode == "raid" then
+        if Fusion.peek(UIGlobals.RaidIntermission) then
+            if CFG.autoRaidVote then
+                local chosen = CFG.raidCards[base] or "Auto"
+                local card = chosen == "Auto" and chooseBoon() or chosen
+                pcall(function()
+                    Network.Raid_VoteCard:FireServer(card)
+                end)
+            end
             pcall(function()
-                Network.Raid_VoteCard:FireServer(card)
+                Network.Raid_ReadyNextStage:FireServer()
             end)
         end
-        pcall(function()
-            Network.Raid_ReadyNextStage:FireServer()
-        end)
+        return
     end
+
+    if gamemode and gamemode ~= "overworld" then
+        return
+    end
+
+    local lobby = Fusion.peek(ClientLobbyService.CurrentLobby)
+    if lobby then
+        pcall(function()
+            Network.Lobby_SetReady:FireServer(true, nil)
+        end)
+        return
+    end
+
+    local tier = CFG.raidTiers[base] or 1
+    pcall(function()
+        Network.Lobby_SetChosenChallenge:FireServer(base, tier)
+    end)
+    task.defer(function()
+        pcall(function()
+            Network.Lobby_SetReady:FireServer(true, nil)
+        end)
+    end)
+    bot.raids += 1
 end
 
 local SHOP_IDS = { "GoldMerchant", "RaidMerchant", "ShardMerchant" }
@@ -1869,10 +1912,10 @@ InfoGroup:AddLabel("Anti AFK", true)
 InfoGroup:AddLabel("Active. The script keeps the session alive automatically.", true)
 
 --------------------------------------------------------------------------------
--- CHESTS (inside Auto Farm tab, right side)
+-- CHESTS (inside Game Modes tab, right side)
 --------------------------------------------------------------------------------
 
-local ChestBox = Tabs.Farm:AddGroupbox({
+local ChestBox = Tabs.GameModes:AddGroupbox({
     Side = "Right",
     Name = "Chests",
     Description = "auto open",
@@ -2295,6 +2338,15 @@ for _, base in ipairs(RAID_BASES) do
         Func = function()
             doRaidTick(base)
             updateStatus()
+        end,
+    })
+
+    left:AddToggle("AutoRetry_" .. base, {
+        Text = "Auto Retry Raid",
+        Default = false,
+        Tooltip = "Votes Retry automatically when the results screen appears.",
+        Callback = function(value)
+            CFG.autoRetryRaid = value
         end,
     })
 
