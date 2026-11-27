@@ -276,6 +276,7 @@ local CFG = {
     shopOffer = { GoldMerchant = 1, RaidMerchant = 1, ShardMerchant = 1 },
     shopQty = 1,
     autoRaidVote = true,
+    autoNextStage = false,
     autoRetryRaid = false,
     chestPriority = true,
     chestRetryDelay = 4,
@@ -349,6 +350,7 @@ local bot = {
     lastSummon = 0,
     lastReroll = 0,
     lastRaid = 0,
+    lastNext = 0,
     lastShop = 0,
     lastAscend = 0,
     lastFeed = 0,
@@ -413,6 +415,8 @@ local SHOP_IDS = { "GoldMerchant", "RaidMerchant", "ShardMerchant" }
 local liveReinforcementPhone
 local sessionUptime
 local currentWorld
+local BOON_PRIORITY
+local openChests
 local raidActiveBase
 
 local function matchesFilter(pack, info)
@@ -635,29 +639,11 @@ local function updateStatus()
     if summonLabel then
         summonLabel:SetText("Pulls: " .. bot.summons .. " | Banner: " .. CFG.banner .. " | Count: " .. CFG.pullCount)
     end
-    local inLobby = Fusion.peek(ClientLobbyService.CurrentLobby) ~= nil
-    local gamemode = tostring(Fusion.peek(UIGlobals.GamemodeId) or "none")
-    local intermission = Fusion.peek(UIGlobals.RaidIntermission) and true or false
-    local results = Fusion.peek(ClientMatchResultsService.HasMatchResults)
-        or Fusion.peek(ClientMatchResultsService.IsOpen)
     for _, base in ipairs(RAID_BASES) do
         local label = raidLabels[base]
         if label then
             label:SetText("Tier " .. (CFG.raidTiers[base] or 1)
-                .. " | Enabled: " .. tostring(CFG.raidEnabled[base])
-                .. " | Mode: " .. gamemode
-                .. " | Lobby: " .. tostring(inLobby)
-                .. " | Intermission: " .. tostring(intermission)
-                .. " | Results: " .. tostring(results and true or false)
-                .. " | Retry: " .. tostring(CFG.autoRetryRaid)
-                .. " (x" .. bot.retries .. ")"
-                .. " | Phone: " .. tostring(bot.phonePresent and "found" or "none")
-                .. " | Sid: " .. tostring(bot.phoneSid and "ok" or "nil")
-                .. " | Prompts: " .. bot.prompts
-                .. " | Broken: " .. bot.phones
-                .. " | Chest first: " .. tostring(CFG.chestPriority)
-.. " | Opened: " .. bot.chests
-.. " | Starts: " .. bot.raids)
+                .. " | " .. (CFG.raidEnabled[base] and "Active" or "Idle"))
         end
     end
 
@@ -978,6 +964,73 @@ raidActiveBase = function()
     return nil
 end
 
+local function raidIntermissionData()
+    local raw = Fusion.peek(UIGlobals.RaidIntermission)
+    if type(raw) ~= "string" or raw == "" then
+        return nil
+    end
+    local ok, data = pcall(function()
+        return HttpService:JSONDecode(raw)
+    end)
+    return ok and type(data) == "table" and data or nil
+end
+
+local function pickRaidCard(cards, preferred)
+    if type(cards) ~= "table" then
+        return nil
+    end
+
+    local offered = {}
+    for key, value in pairs(cards) do
+        if type(value) == "string" then
+            offered[#offered + 1] = value
+        elseif type(key) == "string" then
+            offered[#offered + 1] = key
+        end
+    end
+    if #offered == 0 then
+        return nil
+    end
+
+    if preferred and preferred ~= "Auto" and table.find(offered, preferred) then
+        return preferred
+    end
+    for _, id in ipairs(BOON_PRIORITY) do
+        if table.find(offered, id) then
+            return id
+        end
+    end
+    return offered[1]
+end
+
+local function doRaidIntermission()
+    local base = raidActiveBase() or "marines"
+    local data = raidIntermissionData()
+    if not data then
+        return
+    end
+
+    local viewer = tostring(Players.LocalPlayer.UserId)
+    local card = CFG.autoRaidVote and pickRaidCard(data.cards, CFG.raidCards[base]) or nil
+
+    if card and not data.chosen then
+        pcall(function()
+            Network.Raid_VoteCard:FireServer(card)
+        end)
+    end
+
+    if CFG.autoNextStage and data.chosen and os.clock() - bot.lastNext >= 1 then
+        local serverNow = workspace:GetServerTimeNow()
+        if (not data.gateAt or serverNow >= data.gateAt)
+            and not (data.ready and data.ready[viewer]) then
+            bot.lastNext = os.clock()
+            pcall(function()
+                Network.Raid_ReadyNextStage:FireServer()
+            end)
+        end
+    end
+end
+
 local function doRaidTick(base)
     base = base or raidActiveBase()
     if not base then
@@ -1017,18 +1070,6 @@ local function doRaidTick(base)
     end
 
     if gamemode == "raid" then
-        if Fusion.peek(UIGlobals.RaidIntermission) then
-            if CFG.autoRaidVote then
-                local chosen = CFG.raidCards[base] or "Auto"
-                local card = chosen == "Auto" and chooseBoon() or chosen
-                pcall(function()
-                    Network.Raid_VoteCard:FireServer(card)
-                end)
-            end
-            pcall(function()
-                Network.Raid_ReadyNextStage:FireServer()
-            end)
-        end
         return
     end
 
@@ -1485,7 +1526,7 @@ sendEvent = function(title, description, fields)
     sendWebhookEmbed(title, description, all, 10181046)
 end
 
-local function openChests()
+openChests = function()
     local items = Fusion.peek(ClientDataService.Fusion.Items) or {}
     local myId = tostring(Players.LocalPlayer.UserId)
     local attempted = 0
@@ -1589,7 +1630,7 @@ local function doClaims()
     end
 end
 
-local BOON_PRIORITY = {
+BOON_PRIORITY = {
     "giant_slayer", "second_wind", "overload", "mend", "quickcast",
     "elemental_fury", "no_respite", "showdown", "steady_footing",
 }
@@ -1962,11 +2003,19 @@ local function step()
         doReroll()
     end
 
-    if raidActiveBase() and now - bot.lastRaid >= 3 then
-        bot.lastRaid = now
-        local ok, err = pcall(doRaidTick)
-        if not ok then
-            warn("[AutoFarm] raid: " .. tostring(err))
+    if now - bot.lastRaid >= 3 then
+        if Fusion.peek(UIGlobals.GamemodeId) == "raid" then
+            bot.lastRaid = now
+            local ok, err = pcall(doRaidIntermission)
+            if not ok then
+                warn("[AutoFarm] raid intermission: " .. tostring(err))
+            end
+        elseif raidActiveBase() then
+            bot.lastRaid = now
+            local ok, err = pcall(doRaidTick)
+            if not ok then
+                warn("[AutoFarm] raid: " .. tostring(err))
+            end
         end
     end
 
@@ -2729,6 +2778,15 @@ for _, base in ipairs(RAID_BASES) do
         end,
     })
 
+    left:AddToggle("AutoNextStage_" .. base, {
+        Text = "Auto Next Stage",
+        Default = false,
+        Tooltip = "Presses Next Stage automatically during the intermission.",
+        Callback = function(value)
+            CFG.autoNextStage = value
+        end,
+    })
+
     left:AddToggle("AutoRetry_" .. base, {
         Text = "Auto Retry Raid",
         Default = false,
@@ -2747,7 +2805,7 @@ for _, base in ipairs(RAID_BASES) do
         end,
     })
 
-    raidLabels[base] = right:AddLabel("Tier 1 | Enabled: false | In lobby: false | Intermission: false | Starts: 0", true, "RaidStatus_" .. base)
+    raidLabels[base] = right:AddLabel("Tier 1 | Idle", true, "RaidStatus_" .. base)
 end
 
 --------------------------------------------------------------------------------
