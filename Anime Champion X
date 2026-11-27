@@ -1,0 +1,2793 @@
+-- Anime Champion X - Auto Farm (Zex UI)
+-- Attack driver mirrors ClientUnitOrderService.submitOrder / nearestOrderablePack.
+-- Catalog extracted from Config.MapConfig and Config.OverworldMode.Worlds.
+
+local repo = "https://raw.githubusercontent.com/SETHHHX/Zex-Ui-Lib/main/"
+
+local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
+
+-- The library fetches Lucide icons from a repo that returns 404.
+-- Fall back to the maintained fork before any tab is created.
+if not Library:GetIcon("user") then
+    pcall(function()
+        local source = game:HttpGet("https://raw.githubusercontent.com/notpoiu/lucide-roblox-direct/refs/heads/main/source.lua")
+        local icons = loadstring(source)()
+        if type(icons) == "table" and type(icons.GetAsset) == "function" then
+            Library:SetIconModule(icons)
+        end
+    end)
+end
+
+local ThemeManager = loadstring(game:HttpGet(repo .. "addons/ThemeManager.lua"))()
+local SaveManager = loadstring(game:HttpGet(repo .. "addons/SaveManager.lua"))()
+
+local Options = Library.Options
+local Toggles = Library.Toggles
+
+Library.ForceCheckbox = false
+Library.ShowToggleFrameInKeybinds = true
+
+local Window = Library:CreateWindow({
+    Title = "LUNAR",
+    Subtitle = "Anime Champion X",
+    Footer = "LUNAR",
+    Icon = 114753090358684,
+    NotifySide = "Right",
+    ShowCustomCursor = false,
+    DisableSearch = true,
+    DisableNotificationBell = true,
+    Center = true,
+    AutoShow = true,
+    Closable = true,
+    Minimizable = true,
+    MobileToggleIcon = 114753090358684,
+    MobileToggleSize = 54,
+    ShowMobileLockButton = false,
+    ShowMobileButtons = true,
+})
+
+local Tabs = {
+    Farm = Window:AddTab("Auto Farm", "swords"),
+    Features = Window:AddTab("Auto Quest", "scroll-text"),
+    GameModes = Window:AddTab("Game Modes", "dices"),
+    SummonEquip = Window:AddTab("Summon / Equip", "sparkles"),
+    Shop = Window:AddTab("Shop", "shopping-bag"),
+    Inventory = Window:AddTab("Inventory", "backpack"),
+    Webhooks = Window:AddTab("Webhooks", "webhook"),
+    Info = Window:AddTab("Info", "gem"),
+    ["UI Settings"] = Window:AddTab("UI Settings", "settings"),
+}
+
+--------------------------------------------------------------------------------
+-- CATALOG - verified from the live client
+--------------------------------------------------------------------------------
+
+local WORLD_ORDER = { "alien", "pirate", "ninja", "city", "ant" }
+
+local MAPS = {
+    all    = { name = "All Maps",       levels = "1-49",  mapId = nil },
+    alien  = { name = "Blue Planet",    levels = "1-10",  mapId = "alien_overworld" },
+    pirate = { name = "Pirate Town",    levels = "11-19", mapId = "pirate_overworld" },
+    ninja  = { name = "Land of Ninjas", levels = "21-29", mapId = "ninja_overworld" },
+    city   = { name = "Curse City",     levels = "31-39", mapId = "city_overworld" },
+    ant    = { name = "Ant Invasion",   levels = "41-49", mapId = "ant_overworld" },
+}
+
+local ENEMIES = {
+    alien = {
+        alien_recruit = "Alien Recruit",
+        alien_gunner  = "Alien Gunner",
+        alien_warrior = "Alien Warrior",
+        alien_brute   = "Alien Brute",
+        alien_general = "Alien General",
+        alien_boss    = "Alien Boss",
+    },
+    pirate = {
+        marine_grunt     = "Marine Grunt",
+        marine_medic     = "Marine Medic",
+        marine_rifleman  = "Marine Rifleman",
+        marine_cannoneer = "Marine Cannoneer",
+        marine_officer   = "Marine Officer",
+        marine_lieutenant = "Marine Lieutenant",
+        marine_captain   = "Marine Captain",
+        prisoner_post    = "Prisoner Post",
+    },
+    ninja = {
+        fire_shinobi   = "Fire Shinobi",
+        fire_kunoichi  = "Fire Kunoichi",
+        fire_jonin     = "Fire Jonin",
+        water_shinobi  = "Water Shinobi",
+        water_kunoichi = "Water Kunoichi",
+        water_jonin    = "Water Jonin",
+        sand_shinobi   = "Sand Shinobi",
+        sand_kunoichi  = "Sand Kunoichi",
+        sand_jonin     = "Sand Jonin",
+        lightning_shinobi  = "Lightning Shinobi",
+        lightning_kunoichi = "Lightning Kunoichi",
+        lightning_jonin    = "Lightning Jonin",
+        fire_jonin_sealed     = "Fire Jonin (Sealed)",
+        water_jonin_sealed    = "Water Jonin (Sealed)",
+        sand_jonin_sealed     = "Sand Jonin (Sealed)",
+        lightning_jonin_sealed = "Lightning Jonin (Sealed)",
+        snake_ninja    = "Snake Ninja (Boss)",
+    },
+    city = {
+        bound_spirit    = "Bound Spirit",
+        cursed_spirit   = "Cursed Spirit",
+        vessel          = "Vessel",
+        weeping_bud     = "Weeping Bud",
+        malformed_curse = "Malformed Curse",
+        veiled_spirit   = "Veiled Spirit",
+        veil_vessel_1   = "Veil Vessel 1",
+        veil_vessel_2   = "Veil Vessel 2",
+        veil_vessel_3   = "Veil Vessel 3",
+        spirit_user     = "Spirit User",
+        curse_king      = "Curse King (Boss)",
+    },
+    ant = {
+        worker_ant           = "Worker Ant",
+        soldier_ant          = "Soldier Ant",
+        soldier_ant_awakened = "Awakened Soldier Ant",
+        ant_spitter_awakened = "Awakened Ant Spitter",
+        royal_guard          = "Royal Guard",
+        ant_king             = "Ant King (Boss)",
+    },
+}
+
+local MAP_IDS = { "alien", "pirate", "ninja", "city", "ant", "all" }
+
+local ENEMY_LABELS = {}
+for worldId, list in pairs(ENEMIES) do
+    for id, label in pairs(list) do
+        ENEMY_LABELS[id] = { label = label, world = worldId }
+    end
+end
+
+local function formatMap(id)
+    local m = MAPS[id]
+    if not m then return tostring(id) end
+    local label = m.name .. " [lv " .. m.levels .. "]"
+    if id == "ant" then
+        label = label .. " (locked)"
+    end
+    return label
+end
+
+local function buildEnemyIds(worldId)
+    local ids = {}
+    if worldId == "all" then
+        for _, w in ipairs(WORLD_ORDER) do
+            for id in pairs(ENEMIES[w]) do
+                ids[#ids + 1] = id
+            end
+        end
+    else
+        for id in pairs(ENEMIES[worldId] or {}) do
+            ids[#ids + 1] = id
+        end
+    end
+    table.sort(ids)
+    return ids
+end
+
+local function formatEnemy(id)
+    local info = ENEMY_LABELS[id]
+    if not info then return tostring(id) end
+    return info.label .. " [" .. info.world .. "]"
+end
+
+--------------------------------------------------------------------------------
+-- ATTACK DRIVER
+--------------------------------------------------------------------------------
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+
+local Network = require(ReplicatedStorage.Network)
+local replicator = require(ReplicatedStorage.Client.replicator)
+local Components = require(ReplicatedStorage.Shared.Components)
+local Packs = require(ReplicatedStorage.Shared.combat.Packs)
+local TeamUtils = require(ReplicatedStorage.Shared.utils.TeamUtils)
+local HostileFocus = require(ReplicatedStorage.Client.HostileFocus)
+local world = require(ReplicatedStorage.Shared.ecs.world)
+local CombatConfig = require(ReplicatedStorage.Config.CombatConfig)
+local Fusion = require(ReplicatedStorage.Packages.Fusion)
+local ClientRosterService = require(ReplicatedStorage.Client.services.ClientRosterService)
+local ClientUnitOrderService = require(ReplicatedStorage.Client.services.ClientUnitOrderService)
+local ClientAbilityService = require(ReplicatedStorage.Client.services.ClientChampionAbilityService)
+local ClientQuestContext = require(ReplicatedStorage.Client.services.ClientQuestContext)
+local QuestLogic = require(ReplicatedStorage.Shared.QuestLogic)
+local Quests = require(ReplicatedStorage.Config.Quests)
+local BannerRules = require(ReplicatedStorage.Shared.BannerRules)
+local TraitDefs = require(ReplicatedStorage.Shared.TraitDefs)
+local ClientDataService = require(ReplicatedStorage.Client.services.ClientDataService)
+local CharacterDefs = require(ReplicatedStorage.Shared.CharacterDefs)
+local ClientLobbyService = require(ReplicatedStorage.Client.services.ClientLobbyService)
+local RaidRun = require(ReplicatedStorage.Config.RaidRun)
+local MerchantCatalog = require(ReplicatedStorage.Config.MerchantCatalog)
+local ItemDefs = require(ReplicatedStorage.Shared.ItemDefs)
+local ChampionRules = require(ReplicatedStorage.Shared.ChampionRules)
+local ChampionRanking = require(ReplicatedStorage.Shared.ChampionRanking)
+local HttpService = game:GetService("HttpService")
+local Repairs = require(ReplicatedStorage.Config.Repairs)
+local OverworldMode = require(ReplicatedStorage.Config.OverworldMode)
+local BossesFolder = ReplicatedStorage.Config.Bosses
+local LevelConfig = require(ReplicatedStorage.Config.LevelConfig)
+local ChampionFeedConfig = require(ReplicatedStorage.Config.ChampionFeedConfig)
+local RarityConfig = require(ReplicatedStorage.Config.RarityConfig)
+local AutoDismantleRules = require(ReplicatedStorage.Shared.AutoDismantle)
+local ChestClaimants = require(ReplicatedStorage.Shared.ChestClaimants)
+
+local function ownedChampionUids()
+    local list = {}
+    local champions = Fusion.peek(ClientDataService.Fusion.Champions) or {}
+    for uid in pairs(champions) do
+        if typeof(uid) == "string" then
+            list[#list + 1] = uid
+        end
+    end
+    table.sort(list)
+    return #list > 0 and list or { "-" }
+end
+
+local function formatChampion(uid)
+    if not uid or uid == "-" then
+        return "-"
+    end
+    local champions = Fusion.peek(ClientDataService.Fusion.Champions) or {}
+    local champ = champions[uid]
+    local charId = champ and champ.id
+    local ok, def = pcall(function()
+        return charId and CharacterDefs.get(charId)
+    end)
+    local name = (ok and def and def.displayName) or charId or uid
+    return tostring(name)
+end
+
+local CFG = {
+    tick = 0.3,
+    abilityTick = 1.0,
+    autoAttack = false,
+    autoAbilities = true,
+    respectFocus = true,
+    lockTarget = true,
+    teleportToMobs = false,
+    teleportRange = 20,
+    autoCollect = true,
+    autoClaimQuests = false,
+    autoClaimDaily = true,
+    autoAcceptQuests = false,
+    autoQuestTargeting = true,
+    autoSummon = false,
+    banner = "alien",
+    pullCount = 1,
+    summonBoost = "None",
+    raidEnabled = { marines = false, curse_city = false },
+    raidTiers = { marines = 1, curse_city = 1 },
+    raidCards = { marines = "Auto", curse_city = "Auto" },
+    shopEnabled = { GoldMerchant = false, RaidMerchant = false, ShardMerchant = false },
+    shopOffer = { GoldMerchant = 1, RaidMerchant = 1, ShardMerchant = 1 },
+    shopQty = 1,
+    autoRaidVote = true,
+    bossTarget = "alien",
+    autoBoss = false,
+    autoEquipBest = false,
+    webhookUrl = "",
+    webhookEnabled = false,
+    webhookMinutes = 5,
+    trackedItems = {},
+    webhookEvents = { summon = true, boss = true, death = true, raid = true, purchase = true },
+    autoOpenChest = false,
+    openKeyChest = false,
+    autoDismantle = false,
+    dismantleRarities = { Common = true, Rare = true },
+    autoClaims = false,
+    smartFeed = true,
+    autoAscend = false,
+    autoFeed = false,
+    ascendTarget = nil,
+    feedTarget = nil,
+    autoReroll = false,
+    traitUid = nil,
+    traitSlot = "1",
+    traitTarget = "None",
+    map = "alien",
+    enemies = {},
+}
+
+local bot = {
+    targetPack = nil,
+    attacks = 0,
+    casts = 0,
+    collected = 0,
+    quests = 0,
+    accepted = 0,
+    summons = 0,
+    rerolls = 0,
+    raids = 0,
+    purchases = 0,
+    ascends = 0,
+    feeds = 0,
+    bosses = 0,
+    equips = 0,
+    webhooks = 0,
+    chests = 0,
+    dismantles = 0,
+    claims = 0,
+    targetName = "-",
+    livePacks = 0,
+    lastAttack = 0,
+    lastAbility = 0,
+    lastTeleport = 0,
+    lastCollect = 0,
+    lastQuest = 0,
+    lastObjective = 0,
+    lastAccept = 0,
+    lastSummon = 0,
+    lastReroll = 0,
+    lastRaid = 0,
+    lastShop = 0,
+    lastAscend = 0,
+    lastFeed = 0,
+    lastBoss = 0,
+    lastEquip = 0,
+    lastWebhook = 0,
+    lastChest = 0,
+    lastDismantle = 0,
+    lastClaim = 0,
+    lastWorldCheck = 0,
+    lastStatus = 0,
+}
+
+local claimedDrops = {}
+local claimedQuests = {}
+local activeObjective = nil
+local sendEvent
+local itemName
+local chooseBoon
+local sessionStart = os.time()
+local iconCache = {}
+
+-- Anti AFK: cancels the game's idle state without any UI control.
+task.spawn(function()
+    while true do
+        task.wait(60)
+        pcall(function()
+            Network.AfkExit:FireServer()
+        end)
+    end
+end)
+
+Players.LocalPlayer.Idled:Connect(function()
+    pcall(function()
+        Network.AfkExit:FireServer()
+    end)
+end)
+
+local function localPlayerEntity()
+    for e, p in world:query(Components.Player) do
+        if p == Players.LocalPlayer then
+            return e
+        end
+    end
+    return nil
+end
+
+local function localPivot()
+    local ch = Players.LocalPlayer.Character
+    if ch and ch.PrimaryPart then
+        return ch:GetPivot().Position
+    end
+    return nil
+end
+
+local RAID_BASES = { "marines", "curse_city" }
+local raidActiveBase
+
+local function matchesFilter(pack, info)
+    if raidActiveBase() then
+        return true
+    end
+
+    if activeObjective then
+        for _, member in ipairs(info.members) do
+            if activeObjective.enemyId then
+                local charId = world:get(member, Components.Character)
+                if charId ~= activeObjective.enemyId then
+                    continue
+                end
+            end
+            if activeObjective.shiny and not world:get(member, Components.Shiny) then
+                continue
+            end
+            if activeObjective.element then
+                local el = world:get(member, Components.ElementType)
+                if el ~= activeObjective.element then
+                    continue
+                end
+            end
+            return true
+        end
+        return false
+    end
+
+    local packWorld = world:get(pack, Components.PackWorld)
+    if CFG.map ~= "all" and packWorld ~= CFG.map then
+        return false
+    end
+
+    if next(CFG.enemies) then
+        for _, member in ipairs(info.members) do
+            local charId = world:get(member, Components.Character)
+            if charId and CFG.enemies[charId] then
+                return true
+            end
+        end
+        return false
+    end
+
+    return true
+end
+
+-- Click-equivalent wire call used by ClientUnitOrderService.submitOrder.
+local function attackPack(pack, info)
+    if not Packs.isLivePack(pack) or not Packs.hasActiveMember(pack) then
+        return false
+    end
+
+    local sid = replicator:get_server_entity(pack)
+    if not sid then
+        return false
+    end
+
+    local ok = pcall(function()
+        Network.EngagePack:FireServer(sid)
+    end)
+    if not ok then
+        return false
+    end
+
+    local member = info.members[1]
+    bot.targetName = (member and world:get(member, Components.DisplayName)) or "?"
+    bot.attacks += 1
+    return true
+end
+
+local function targetStillValid(pack, info)
+    if not pack or not info then
+        return false
+    end
+    if not Packs.isLivePack(pack) or not Packs.hasActiveMember(pack) then
+        return false
+    end
+    if not matchesFilter(pack, info) then
+        return false
+    end
+
+    local pos = localPivot()
+    local me = localPlayerEntity()
+    local member = info.members[1]
+    if not (pos and me and member and info.centroid) then
+        return false
+    end
+    if not TeamUtils.areEntitiesHostile(me, member) then
+        return false
+    end
+
+    local dx = info.centroid.X - pos.X
+    local dz = info.centroid.Z - pos.Z
+    local limit = CFG.teleportToMobs and math.huge or CombatConfig.ATTACK_ORDER.MAX_DISTANCE
+    return math.sqrt(dx * dx + dz * dz) <= limit
+end
+
+local function nearestHostile(summaries)
+    local me, pos = localPlayerEntity(), localPivot()
+    if not (me and pos) then
+        return nil, nil
+    end
+
+    local focus = CFG.respectFocus and HostileFocus.resolve() or nil
+    local limit = CFG.teleportToMobs and math.huge or CombatConfig.ATTACK_ORDER.MAX_DISTANCE
+    local best, bestInfo, bestDist = nil, nil, limit
+
+    for pack, info in pairs(summaries or Packs.activeSummaries()) do
+        if Packs.isLivePack(pack) and Packs.hasActiveMember(pack) and info.centroid then
+            if not (focus and focus.packSet[pack]) and matchesFilter(pack, info) then
+                local member = info.members[1]
+                if member and TeamUtils.areEntitiesHostile(me, member) then
+                    local dx = info.centroid.X - pos.X
+                    local dz = info.centroid.Z - pos.Z
+                    local dist = math.sqrt(dx * dx + dz * dz)
+                    if dist <= bestDist then
+                        best, bestInfo, bestDist = pack, info, dist
+                    end
+                end
+            end
+        end
+    end
+
+    return best, bestInfo
+end
+
+local function castAbilities()
+    local roster = Fusion.peek(ClientRosterService.ActiveRoster) or {}
+    for _, uid in pairs(roster) do
+        if typeof(uid) == "string" and ClientAbilityService.IsReady(uid) then
+            local ok = pcall(function()
+                return ClientUnitOrderService.ActivateAbility(uid)
+            end)
+            if ok then
+                bot.casts += 1
+            end
+        end
+    end
+end
+
+local function countLivePacks()
+    local count = 0
+    for pack, info in pairs(Packs.activeSummaries()) do
+        if Packs.isLivePack(pack) and Packs.hasActiveMember(pack) and matchesFilter(pack, info) then
+            count += 1
+        end
+    end
+    return count
+end
+
+local statusLabel, actionLabel, questLabel, summonLabel, traitLabel
+local raidLabels = {}
+local shopLabels = {}
+local ascendLabel, feedLabel, bossLabel, equipLabel, webhookLabel
+local chestLabel, dismantleLabel, claimsLabel
+
+local function updateStatus()
+    if not statusLabel or not actionLabel then
+        return
+    end
+    bot.livePacks = countLivePacks()
+    local mapName = MAPS[CFG.map] and MAPS[CFG.map].name or CFG.map
+    local enemyCount = 0
+    for _ in pairs(CFG.enemies) do enemyCount += 1 end
+    local enemyText = next(CFG.enemies) and (enemyCount .. " selected") or "all"
+    statusLabel:SetText("Map: " .. mapName .. " | Enemies: " .. enemyText .. " | Live packs: " .. bot.livePacks)
+    actionLabel:SetText("Target: " .. bot.targetName .. " | Attacks: " .. bot.attacks .. " | Casts: " .. bot.casts .. " | Drops: " .. bot.collected)
+
+    if questLabel then
+        local targetText = "-"
+        if activeObjective then
+            if activeObjective.enemyId then
+                targetText = activeObjective.enemyId
+            elseif activeObjective.shiny then
+                targetText = "glistening"
+            elseif activeObjective.element then
+                targetText = activeObjective.element .. " enemies"
+            end
+        end
+        questLabel:SetText("Accepted: " .. bot.accepted .. " | Claimed: " .. bot.quests .. " | Target: " .. targetText)
+    end
+    if summonLabel then
+        summonLabel:SetText("Pulls: " .. bot.summons .. " | Banner: " .. CFG.banner .. " | Count: " .. CFG.pullCount)
+    end
+    local inLobby = Fusion.peek(ClientLobbyService.CurrentLobby) ~= nil
+    local intermission = ReplicatedStorage:GetAttribute("RaidIntermission") and true or false
+    for _, base in ipairs(RAID_BASES) do
+        local label = raidLabels[base]
+        if label then
+            label:SetText("Tier " .. (CFG.raidTiers[base] or 1) .. " | Enabled: " .. tostring(CFG.raidEnabled[base]) .. " | In lobby: " .. tostring(inLobby) .. " | Intermission: " .. tostring(intermission) .. " | Starts: " .. bot.raids)
+        end
+    end
+
+    local items = Fusion.peek(ClientDataService.Fusion.Items) or {}
+    for _, merchantId in ipairs(SHOP_IDS) do
+        local label = shopLabels[merchantId]
+        if label then
+            local catalog = MerchantCatalog.get(merchantId)
+            local currency = catalog and catalog.currencyId or "?"
+            label:SetText("Enabled: " .. tostring(CFG.shopEnabled[merchantId])
+                .. " | " .. currency .. ": " .. tostring(items[currency] or 0)
+                .. " | Purchases: " .. bot.purchases)
+        end
+    end
+
+    if equipLabel then
+        equipLabel:SetText("Auto equip: " .. tostring(CFG.autoEquipBest) .. " | Changes: " .. bot.equips)
+    end
+    if webhookLabel then
+        local currentUrl = Options.WebhookUrl and Options.WebhookUrl.Value or CFG.webhookUrl
+        webhookLabel:SetText("Tracker: " .. tostring(CFG.webhookEnabled)
+            .. " | URL: " .. ((type(currentUrl) == "string" and currentUrl ~= "") and "set" or "empty")
+            .. " | Every: " .. CFG.webhookMinutes .. " min"
+            .. " | Session: " .. sessionUptime()
+            .. " | Sent: " .. bot.webhooks)
+    end
+
+    if chestLabel then
+        chestLabel:SetText("Chests: " .. tostring(CFG.autoOpenChest) .. " | Key chests: " .. tostring(CFG.openKeyChest) .. " | Opened: " .. bot.chests)
+    end
+    if dismantleLabel then
+        dismantleLabel:SetText("Dismantle: " .. tostring(CFG.autoDismantle) .. " | Removed: " .. bot.dismantles)
+    end
+    if claimsLabel then
+        claimsLabel:SetText("Claims: " .. tostring(CFG.autoClaims) .. " | Done: " .. bot.claims)
+    end
+
+    if bossLabel then
+        local okName, name = pcall(function()
+            return OverworldMode.getBossName(CFG.bossTarget)
+        end)
+        local gate = Repairs.forBossGate(CFG.bossTarget)
+        local repaired = Fusion.peek(ClientDataService.Fusion.Repaired) or {}
+        local isRepaired = gate and repaired[gate.id] == true
+        bossLabel:SetText("Boss: " .. tostring(okName and name or CFG.bossTarget)
+            .. " | Portal: " .. tostring(isRepaired and "open" or "locked")
+            .. " | In world: " .. tostring(currentWorld() == CFG.bossTarget)
+            .. " | Actions: " .. bot.bosses)
+    end
+
+    if ascendLabel then
+        ascendLabel:SetText("Target: " .. formatChampion(CFG.ascendTarget) .. " | Ascend: " .. tostring(CFG.autoAscend) .. " | Done: " .. bot.ascends)
+    end
+    if feedLabel then
+        feedLabel:SetText("Target: " .. formatChampion(CFG.feedTarget) .. " | Feed: " .. tostring(CFG.autoFeed) .. " | Done: " .. bot.feeds)
+    end
+
+    if traitLabel then
+        local uid = CFG.traitUid or "-"
+        local cur = CFG.traitUid and currentTrait(CFG.traitUid, CFG.traitSlot) or "-"
+        traitLabel:SetText("Rerolls: " .. bot.rerolls .. " | Champion: " .. formatChampion(uid) .. " | Slot " .. CFG.traitSlot .. ": " .. tostring(cur or "-") .. " | Target: " .. CFG.traitTarget)
+    end
+end
+
+local function teleportToPack(info)
+    local ch = Players.LocalPlayer.Character
+    local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+    if not (hrp and info and info.centroid) then
+        return false
+    end
+
+    local target = info.centroid
+    local from = hrp.Position
+    local dir = Vector3.new(from.X - target.X, 0, from.Z - target.Z)
+    if dir.Magnitude > 0.01 then
+        dir = dir.Unit
+    else
+        dir = Vector3.new(1, 0, 0)
+    end
+
+    local dest = target + dir * (CFG.teleportRange * 0.6) + Vector3.new(0, 3, 0)
+    hrp.CFrame = CFrame.new(dest, Vector3.new(target.X, dest.Y, target.Z))
+    return true
+end
+
+local function travelToMap(mapId)
+    if not mapId or mapId == "all" then
+        return false
+    end
+    local ok = pcall(function()
+        return Network.Overworld_Travel:InvokeServer(mapId)
+    end)
+    return ok
+end
+
+local function collectDrops()
+    local live = {}
+    for _, info in world:query(Components.DropInfo):with(Components.Drop) do
+        if info.id ~= nil then
+            live[info.id] = true
+        end
+    end
+
+    for id in pairs(claimedDrops) do
+        if not live[id] then
+            claimedDrops[id] = nil
+        end
+    end
+
+    for id in pairs(live) do
+        if not claimedDrops[id] then
+            claimedDrops[id] = true
+            pcall(function()
+                Network.ClaimDrop:FireServer(id)
+            end)
+            bot.collected += 1
+        end
+    end
+end
+
+local function claimReadyQuests()
+    local state = Fusion.peek(ClientQuestContext)
+    if not state then
+        return
+    end
+
+    for qid in pairs(claimedQuests) do
+        if QuestLogic.getQuestState(qid, state) ~= "claimable" then
+            claimedQuests[qid] = nil
+        end
+    end
+
+    for _, line in pairs(Quests.getAllLines()) do
+        for _, qid in ipairs(line.quests or {}) do
+            if not claimedQuests[qid] and QuestLogic.getQuestState(qid, state) == "claimable" then
+                claimedQuests[qid] = true
+                local ok = pcall(function()
+                    return Network.ClaimQuest:InvokeServer(qid)
+                end)
+                if ok then
+                    bot.quests += 1
+                end
+            end
+        end
+    end
+
+    if CFG.autoClaimDaily and QuestLogic.getDailyBonusProgress(state).state == "claimable" then
+        local ok = pcall(function()
+            return Network.ClaimDailyBonus:InvokeServer()
+        end)
+        if ok then
+            bot.quests += 1
+        end
+    end
+end
+
+local function acceptReadyQuests()
+    local state = Fusion.peek(ClientQuestContext)
+    if not state then
+        return
+    end
+
+    for _, line in pairs(Quests.getAllLines()) do
+        for _, qid in ipairs(line.quests or {}) do
+            local okOffer, offer = pcall(function()
+                return QuestLogic.getOffer(qid, state)
+            end)
+            if okOffer and offer and offer.available and offer.npcId then
+                local ok = pcall(function()
+                    return Network.AcceptNpcQuest:InvokeServer(offer.npcId, qid)
+                end)
+                if ok then
+                    bot.accepted += 1
+                end
+            end
+        end
+    end
+end
+
+local function doSummon()
+    local boost = CFG.summonBoost ~= "None" and CFG.summonBoost or nil
+    local ok, result = pcall(function()
+        return Network.PullFromBanner:InvokeServer(CFG.banner, CFG.pullCount, boost)
+    end)
+    if ok then
+        bot.summons += 1
+        if CFG.webhookEvents.summon then
+            sendEvent("LUNAR - Summon", "Banner pull completed.", {
+                { name = "Banner", value = CFG.banner, inline = true },
+                { name = "Pulls", value = tostring(CFG.pullCount), inline = true },
+                { name = "Rewards", value = type(result) == "table" and (#result .. " items") or "ok", inline = true },
+            })
+        end
+    end
+    return ok, result
+end
+
+local function currentTrait(uid, slot)
+    local champions = Fusion.peek(ClientDataService.Fusion.Champions) or {}
+    local champ = champions[uid]
+    return champ and champ.traits and champ.traits[slot] or nil
+end
+
+local function doReroll()
+    local uid = CFG.traitUid
+    if not uid then
+        return false
+    end
+
+    if CFG.traitTarget ~= "None" and currentTrait(uid, CFG.traitSlot) == CFG.traitTarget then
+        return false
+    end
+
+    local ok = pcall(function()
+        return Network.RerollChampionTrait:InvokeServer(uid, CFG.traitSlot)
+    end)
+    if ok then
+        bot.rerolls += 1
+    end
+    return ok
+end
+
+local function currentUnmetObjective()
+    local state = Fusion.peek(ClientQuestContext)
+    if not state then
+        return nil
+    end
+
+    local ids = {}
+    for _, line in pairs(Quests.getAllLines()) do
+        for _, qid in ipairs(line.quests or {}) do
+            if QuestLogic.getQuestState(qid, state) == "in_progress" then
+                ids[#ids + 1] = qid
+            end
+        end
+    end
+    if #ids == 0 then
+        return nil
+    end
+
+    local ok, unmet = pcall(function()
+        return QuestLogic.unmetObjectives(state, ids)
+    end)
+    if not ok or not unmet or #unmet == 0 then
+        return nil
+    end
+    return unmet[1]
+end
+
+local function objectiveTarget(objective)
+    if not objective then
+        return nil
+    end
+    local o = objective.objective or objective
+    if not o then
+        return nil
+    end
+
+    if o.kind == "kill" or o.kind == "collect" then
+        return o.enemyId and { enemyId = o.enemyId } or nil
+    end
+
+    if o.kind == "flag" and type(o.flagId) == "string" then
+        local n = o.flagId:match("(%d+)$")
+        if n then
+            return { enemyId = "veil_vessel_" .. n }
+        end
+    end
+
+    if o.kind == "event" then
+        if o.event == "glistening_kill" then
+            return { shiny = true }
+        end
+        if o.enemyElement then
+            return { element = o.enemyElement }
+        end
+    end
+
+    return nil
+end
+
+local function doQuestActions()
+    local unmet = currentUnmetObjective()
+    if not unmet then
+        return
+    end
+    local o = unmet.objective or unmet
+    if not o then
+        return
+    end
+
+    if o.kind == "repair" and o.repairId then
+        pcall(function()
+            return Network.RepairObject:InvokeServer(o.repairId)
+        end)
+    elseif o.kind == "find" and o.questItemId then
+        pcall(function()
+            return Network.FindQuestItem:InvokeServer(o.questItemId)
+        end)
+    elseif o.kind == "meet" and o.npcId then
+        pcall(function()
+            return Network.MeetNpc:FireServer(o.npcId)
+        end)
+    end
+end
+
+raidActiveBase = function()
+    for _, base in ipairs(RAID_BASES) do
+        if CFG.raidEnabled[base] then
+            return base
+        end
+    end
+    return nil
+end
+
+local function doRaidTick(base)
+    base = base or raidActiveBase()
+    if not base then
+        return
+    end
+
+    local tier = CFG.raidTiers[base] or 1
+    local lobby = Fusion.peek(ClientLobbyService.CurrentLobby)
+
+    if not lobby then
+        pcall(function()
+            Network.Lobby_SetChosenChallenge:FireServer(base, tier)
+        end)
+        task.defer(function()
+            pcall(function()
+                Network.Lobby_SetReady:FireServer(true, nil)
+            end)
+        end)
+        bot.raids += 1
+        return
+    end
+
+    if ReplicatedStorage:GetAttribute("RaidIntermission") then
+        if CFG.autoRaidVote then
+            local chosen = CFG.raidCards[base] or "Auto"
+            local card = chosen == "Auto" and chooseBoon() or chosen
+            pcall(function()
+                Network.Raid_VoteCard:FireServer(card)
+            end)
+        end
+        pcall(function()
+            Network.Raid_ReadyNextStage:FireServer()
+        end)
+    end
+end
+
+local SHOP_IDS = { "GoldMerchant", "RaidMerchant", "ShardMerchant" }
+
+local function doShopTick()
+    local items = Fusion.peek(ClientDataService.Fusion.Items) or {}
+    local cleared = Fusion.peek(ClientDataService.Fusion.ClearedBosses) or {}
+    local world = Players.LocalPlayer:GetAttribute("OverworldWorldId")
+
+    for _, merchantId in ipairs(SHOP_IDS) do
+        if CFG.shopEnabled[merchantId] then
+            local catalog = MerchantCatalog.get(merchantId)
+            local index = CFG.shopOffer[merchantId]
+            local offer = catalog and catalog.offers[index]
+            if catalog and offer then
+                local openOk, isOpen = pcall(function()
+                    return MerchantCatalog.isOpen(catalog, workspace:GetServerTimeNow())
+                end)
+                local unlockedOk, isUnlocked = pcall(function()
+                    return MerchantCatalog.isOfferUnlocked(offer, cleared)
+                end)
+                local worldOk = not offer.requiredWorld or offer.requiredWorld == world
+
+                if openOk and isOpen and unlockedOk and isUnlocked and worldOk then
+                    local priceOk, price = pcall(function()
+                        return MerchantCatalog.getTotalPrice(offer, CFG.shopQty)
+                    end)
+                    if priceOk and (items[catalog.currencyId] or 0) >= price then
+                        local ok = pcall(function()
+                            return Network.PurchaseMerchantOffer:InvokeServer(merchantId, index, CFG.shopQty)
+                        end)
+                        if ok then
+                            bot.purchases += 1
+                            if CFG.webhookEvents.purchase then
+                                sendEvent("LUNAR - Purchase", "Merchant purchase completed.", {
+                                    { name = "Merchant", value = merchantId, inline = true },
+                                    { name = "Item", value = itemName(offer.itemId), inline = true },
+                                    { name = "Qty", value = tostring(CFG.shopQty), inline = true },
+                                })
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function currentWorld()
+    return Players.LocalPlayer:GetAttribute("OverworldWorldId")
+end
+
+local function doAscend()
+    local champions = Fusion.peek(ClientDataService.Fusion.Champions) or {}
+    local equipped = Fusion.peek(ClientDataService.Fusion.EquippedChampions) or {}
+    local uid = CFG.ascendTarget
+    if not uid or uid == "-" or not champions[uid] then
+        return false
+    end
+
+    local isEquipped = function(id)
+        return table.find(equipped, id) ~= nil
+    end
+
+    local materials = ChampionRules.autoFill(champions, uid, isEquipped)
+    if type(materials) ~= "table" or #materials == 0 then
+        return false
+    end
+
+    local plan = ChampionRules.planStarUp(champions, uid, materials, isEquipped)
+    if not plan then
+        return false
+    end
+
+    local ok = pcall(function()
+        return Network.FuseChampion:InvokeServer(uid, materials)
+    end)
+    if ok then
+        bot.ascends += 1
+    end
+    return ok
+end
+
+local function doFeed()
+    local uid = CFG.feedTarget
+    if not uid or uid == "-" then
+        return false
+    end
+
+    local champions = Fusion.peek(ClientDataService.Fusion.Champions) or {}
+    local champ = champions[uid]
+    if not champ then
+        return false
+    end
+
+    local cap = LevelConfig.MAX_LEVEL
+    local currentLevel = LevelConfig.resolve(champ).level or 0
+    if currentLevel >= cap then
+        return false
+    end
+
+    local items = Fusion.peek(ClientDataService.Fusion.Items) or {}
+    local foods = {}
+    for itemId, count in pairs(items) do
+        local ok, canFeed = pcall(function()
+            return ItemDefs.isFeedable(itemId)
+        end)
+        if ok and canFeed and count > 0 then
+            foods[itemId] = count
+        end
+    end
+    if next(foods) == nil then
+        return false
+    end
+
+    local bestItem, bestCount, bestRate = nil, 0, 0
+    for itemId, count in pairs(foods) do
+        local okCan, can = pcall(function()
+            return ChampionFeedConfig.canUseFood(champ, itemId, cap, foods)
+        end)
+        if okCan and can then
+            local okNeed, need = pcall(function()
+                return ChampionFeedConfig.getFoodCountToCap(champ, itemId, cap, foods)
+            end)
+            local use = math.min(count, okNeed and need or count)
+            local food = ItemDefs.getFood(itemId)
+            local xp = food and food.xp or 0
+            local rate = xp > 0 and xp or 0
+            if use > 0 and (rate > bestRate or (rate == bestRate and use > bestCount)) then
+                bestItem, bestCount, bestRate = itemId, use, rate
+            end
+        end
+    end
+
+    if not bestItem then
+        return false
+    end
+
+    local payload = { [bestItem] = bestCount }
+    local ok = pcall(function()
+        return Network.FeedChampion:InvokeServer(uid, payload)
+    end)
+    if ok then
+        bot.feeds += 1
+    end
+    return ok
+end
+
+local function doBoss()
+    local world = CFG.bossTarget
+
+    if currentWorld() ~= world then
+        travelToMap(world)
+        return false
+    end
+
+    local repaired = Fusion.peek(ClientDataService.Fusion.Repaired) or {}
+    local gate = Repairs.forBossGate(world)
+    if gate and not repaired[gate.id] then
+        local items = Fusion.peek(ClientDataService.Fusion.Items) or {}
+        if (items.gold or 0) >= (gate.price or 0) then
+            local ok = pcall(function()
+                return Network.RepairObject:InvokeServer(gate.id)
+            end)
+            if ok then
+                bot.bosses += 1
+            end
+        end
+        return false
+    end
+
+    local ok = pcall(function()
+        return Network.ChallengeBoss:InvokeServer(world)
+    end)
+    if ok then
+        bot.bosses += 1
+        if CFG.webhookEvents.boss then
+            local nameOk, name = pcall(function()
+                return OverworldMode.getBossName(world)
+            end)
+            sendEvent("LUNAR - Boss Challenge", "Boss encounter started.", {
+                { name = "Boss", value = tostring(nameOk and name or world), inline = true },
+                { name = "World", value = world, inline = true },
+            })
+        end
+    end
+    return ok
+end
+
+local function doEquipBest()
+    local champions = Fusion.peek(ClientDataService.Fusion.Champions) or {}
+    local slots = Fusion.peek(ClientDataService.Fusion.EquipSlots)
+    local current = Fusion.peek(ClientDataService.Fusion.EquippedChampions) or {}
+
+    local best = ChampionRanking.pickBest(champions, slots, current)
+    if type(best) ~= "table" or #best == #current then
+        local same = true
+        for i, uid in ipairs(best or {}) do
+            if current[i] ~= uid then same = false break end
+        end
+        if same then return false end
+    end
+
+    local ok = pcall(function()
+        return Network.SetEquippedChampions:FireServer(best)
+    end)
+    if ok then
+        bot.equips += 1
+    end
+    return ok
+end
+
+local WEBHOOK_NAME = "lunar"
+local WEBHOOK_ICON_ID = "99631978572502"
+local itemSnapshot = nil
+local championSnapshot = nil
+
+local function iconUrl(assetId)
+    if not assetId then
+        return nil
+    end
+    if iconCache[assetId] ~= nil then
+        return iconCache[assetId]
+    end
+
+    local url
+    local ok, body = pcall(function()
+        return game:HttpGet("https://thumbnails.roblox.com/v1/assets?assetIds=" .. tostring(assetId) .. "&size=420x420&format=Png&isCircular=false")
+    end)
+    if ok and body then
+        local okDecode, data = pcall(function()
+            return HttpService:JSONDecode(body)
+        end)
+        if okDecode and data and data.data and data.data[1] and data.data[1].imageUrl then
+            url = data.data[1].imageUrl
+        end
+    end
+    if not url then
+        url = "https://www.roblox.com/asset-thumbnail/image?assetId=" .. tostring(assetId) .. "&width=420&height=420&format=png"
+    end
+
+    iconCache[assetId] = url
+    return url
+end
+
+local LUNAR_ICON = iconUrl(WEBHOOK_ICON_ID)
+
+local function itemIconUrl(itemId)
+    local ok, def = pcall(function()
+        return ItemDefs.get(itemId)
+    end)
+    if not (ok and def and def.icon) then
+        return LUNAR_ICON
+    end
+    local assetId = tostring(def.icon):match("(%d+)")
+    return iconUrl(assetId) or LUNAR_ICON
+end
+
+local function sessionUptime()
+    local seconds = os.time() - sessionStart
+    if seconds < 0 then seconds = 0 end
+    return string.format("%02d:%02d:%02d", seconds // 3600, seconds % 3600 // 60, seconds % 60)
+end
+
+itemName = function(itemId)
+    local ok, def = pcall(function()
+        return ItemDefs.get(itemId)
+    end)
+    return (ok and def and def.displayName) or tostring(itemId)
+end
+
+local function postWebhook(payload)
+    local url = CFG.webhookUrl
+    if (not url or url == "") and Options.WebhookUrl then
+        url = Options.WebhookUrl.Value
+        CFG.webhookUrl = url
+    end
+    if type(url) ~= "string" or url == "" then
+        return false, "No webhook URL"
+    end
+    url = url:match("^%s*(.-)%s*$") or url
+
+    local body = HttpService:JSONEncode(payload)
+    local ok, result = pcall(function()
+        if type(request) == "function" then
+            return request({
+                Url = url,
+                Method = "POST",
+                Headers = {
+                    ["Content-Type"] = "application/json",
+                    ["User-Agent"] = "LUNAR",
+                },
+                Body = body,
+            })
+        end
+        return HttpService:PostAsync(url, body, Enum.HttpContentType.ApplicationJson)
+    end)
+
+    if ok then
+        bot.webhooks += 1
+        return true, result
+    end
+    return false, result
+end
+
+local function sessionFields()
+    return {
+        { name = "Player", value = Players.LocalPlayer.Name, inline = true },
+        { name = "Session", value = sessionUptime(), inline = true },
+        { name = "Server", value = tostring(game.JobId ~= "" and game.JobId:sub(1, 8) or "Private"), inline = true },
+    }
+end
+
+local function sendWebhookEmbed(title, description, fields, color)
+    local main = {
+        title = title,
+        description = description,
+        color = color or 10181046,
+        fields = fields or {},
+        footer = { text = "LUNAR - Anime Champion X", icon_url = LUNAR_ICON },
+        thumbnail = { url = LUNAR_ICON },
+        timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+    }
+
+    local payload = {
+        username = WEBHOOK_NAME,
+        avatar_url = LUNAR_ICON,
+        embeds = { main },
+    }
+    return postWebhook(payload)
+end
+
+local function snapshotInventory()
+    local raw = Fusion.peek(ClientDataService.Fusion.Items) or {}
+    local items = {}
+    for id, count in pairs(raw) do
+        items[id] = count
+    end
+    local champions = Fusion.peek(ClientDataService.Fusion.Champions) or {}
+    local count = 0
+    for _ in pairs(champions) do
+        count += 1
+    end
+    return items, count
+end
+
+local function isTracked(itemId)
+    if next(CFG.trackedItems) == nil then
+        return true
+    end
+    return CFG.trackedItems[itemId] == true
+end
+
+local function inventoryChanges(oldItems, oldCount, newItems, newCount)
+    local changes = {}
+    for id, count in pairs(newItems) do
+        if isTracked(id) then
+            local previous = oldItems[id] or 0
+            if count ~= previous then
+                changes[#changes + 1] = { itemId = id, delta = count - previous }
+            end
+        end
+    end
+    for id, count in pairs(oldItems) do
+        if isTracked(id) and newItems[id] == nil then
+            changes[#changes + 1] = { itemId = id, delta = -count }
+        end
+    end
+    if newCount ~= oldCount then
+        changes[#changes + 1] = { itemId = "champion", delta = newCount - oldCount }
+    end
+    table.sort(changes, function(a, b)
+        return math.abs(a.delta) > math.abs(b.delta)
+    end)
+    return changes
+end
+
+local function trackInventory()
+    local items, count = snapshotInventory()
+
+    if not itemSnapshot then
+        itemSnapshot, championSnapshot = items, count
+        local fields = sessionFields()
+        fields[#fields + 1] = { name = "Status", value = "Online", inline = true }
+        fields[#fields + 1] = { name = "Interval", value = CFG.webhookMinutes .. " min", inline = true }
+        sendWebhookEmbed(
+            "LUNAR - Tracker Online",
+            "Inventory tracking is active. Changes will be reported here.",
+            fields,
+            10181046
+        )
+        return
+    end
+
+    local changes = inventoryChanges(itemSnapshot, championSnapshot, items, count)
+    itemSnapshot, championSnapshot = items, count
+
+    if #changes > 0 then
+        local fields = sessionFields()
+        local lines = {}
+
+        for _, change in ipairs(changes) do
+            local sign = change.delta > 0 and "+" or "-"
+            local amount = math.abs(change.delta)
+            local name = change.itemId == "champion" and "Champion(s)" or itemName(change.itemId)
+            lines[#lines + 1] = sign .. " " .. amount .. " " .. name
+        end
+
+        fields[#fields + 1] = { name = "Changes", value = table.concat(lines, "\n"), inline = false }
+        sendWebhookEmbed(
+            "LUNAR - Inventory Update",
+            "A change was detected in your inventory.",
+            fields,
+            10181046
+        )
+    end
+end
+
+sendEvent = function(title, description, fields)
+    local url = CFG.webhookUrl
+    if (not url or url == "") and Options.WebhookUrl then
+        url = Options.WebhookUrl.Value
+    end
+    if type(url) ~= "string" or url == "" then
+        return
+    end
+    local all = sessionFields()
+    for _, field in ipairs(fields or {}) do
+        all[#all + 1] = field
+    end
+    sendWebhookEmbed(title, description, all, 10181046)
+end
+
+local function openChests()
+    local items = Fusion.peek(ClientDataService.Fusion.Items) or {}
+    local myId = tostring(Players.LocalPlayer.UserId)
+
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj:IsA("Model") or obj:IsA("BasePart") then
+            local chestId = obj:GetAttribute("ChestId")
+            if chestId then
+                local claimants = tostring(obj:GetAttribute(ChestClaimants.ATTRIBUTE) or "")
+                if not claimants:find(myId, 1, true) then
+                    local keyItem = obj:GetAttribute(ChestClaimants.KEY_ATTRIBUTE)
+                    local freeList = tostring(obj:GetAttribute(ChestClaimants.FREE_ATTRIBUTE) or "")
+                    local free = keyItem == nil or freeList:find(myId, 1, true) or (items[keyItem] or 0) > 0
+
+                    if free or CFG.openKeyChest then
+                        local ok = pcall(function()
+                            Network.OpenChest:FireServer(chestId)
+                        end)
+                        if ok then
+                            bot.chests += 1
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function doDismantle()
+    local champions = Fusion.peek(ClientDataService.Fusion.Champions) or {}
+    local equipped = Fusion.peek(ClientDataService.Fusion.EquippedChampions) or {}
+    local bestByChar, extras = {}, {}
+
+    for uid, champ in pairs(champions) do
+        local okDef, def = pcall(function()
+            return CharacterDefs.get(champ.id)
+        end)
+        local rarity = (okDef and def and def.rarity) or "Common"
+        local rank = RarityConfig.getRank(rarity) or 0
+        local level = LevelConfig.resolve(champ).level or 0
+        local score = rank * 1000 + level
+        local previous = bestByChar[champ.id]
+
+        if not previous or score > previous.score then
+            if previous then
+                extras[#extras + 1] = previous.uid
+            end
+            bestByChar[champ.id] = { uid = uid, score = score }
+        else
+            extras[#extras + 1] = uid
+        end
+    end
+
+    local final = {}
+    for _, uid in ipairs(extras) do
+        if not table.find(equipped, uid) then
+            local champ = champions[uid]
+            local okDef, def = pcall(function()
+                return CharacterDefs.get(champ.id)
+            end)
+            local rarity = (okDef and def and def.rarity) or "Common"
+            if CFG.dismantleRarities[rarity] and not champ.shiny then
+                final[#final + 1] = uid
+            end
+        end
+    end
+
+    if #final == 0 then
+        return false
+    end
+
+    local ok = pcall(function()
+        return Network.DismantleChampions:InvokeServer(final)
+    end)
+    if ok then
+        bot.dismantles += #final
+    end
+    return ok
+end
+
+local function doClaims()
+    local okAll = pcall(function()
+        return Network.ClaimAllSeasonPass:InvokeServer()
+    end)
+    if okAll then bot.claims += 1 end
+
+    local okCountdown = pcall(function()
+        Network.CountdownPack_Claim:FireServer()
+    end)
+    if okCountdown then bot.claims += 1 end
+
+    local gifts = Fusion.peek(ClientDataService.Fusion.Gifts) or {}
+    for giftId in pairs(gifts) do
+        local ok = pcall(function()
+            return Network.ClaimGift:InvokeServer(giftId)
+        end)
+        if ok then bot.claims += 1 end
+    end
+end
+
+local BOON_PRIORITY = {
+    "giant_slayer", "second_wind", "overload", "mend", "quickcast",
+    "elemental_fury", "no_respite", "showdown", "steady_footing",
+}
+
+chooseBoon = function()
+    local raw = ReplicatedStorage:GetAttribute("RaidCardsTaken")
+    local ok, taken = pcall(function()
+        return RaidRun.decodeTakenIds(raw)
+    end)
+    local used = {}
+    if ok and type(taken) == "table" then
+        for _, id in ipairs(taken) do used[id] = true end
+    end
+
+    for _, id in ipairs(BOON_PRIORITY) do
+        if not used[id] then return id end
+    end
+    for _, id in ipairs(RaidRun.getBoonIds() or {}) do
+        if not used[id] then return id end
+    end
+    return "second_wind"
+end
+
+local function step()
+    local now = os.clock()
+
+    if now - bot.lastObjective >= 1 then
+        bot.lastObjective = now
+        activeObjective = (CFG.autoAcceptQuests and CFG.autoQuestTargeting and not raidActiveBase())
+            and objectiveTarget(currentUnmetObjective()) or nil
+    end
+
+    if CFG.map ~= "all" and not raidActiveBase() and not activeObjective
+        and now - bot.lastWorldCheck >= 3 then
+        bot.lastWorldCheck = now
+        if currentWorld() ~= CFG.map then
+            task.spawn(function()
+                travelToMap(CFG.map)
+            end)
+        end
+    end
+
+    if CFG.autoAttack and now - bot.lastAttack >= CFG.tick then
+        bot.lastAttack = now
+        local summaries = Packs.activeSummaries()
+        local pack, info
+
+        if CFG.lockTarget then
+            pack = bot.targetPack
+            info = pack and summaries[pack]
+            if not targetStillValid(pack, info) then
+                bot.targetPack = nil
+                pack, info = nearestHostile(summaries)
+            end
+        else
+            pack, info = nearestHostile(summaries)
+        end
+
+        if pack and info then
+            bot.targetPack = pack
+
+            if CFG.teleportToMobs and info.centroid and now - bot.lastTeleport >= 1.2 then
+                local pos = localPivot()
+                if pos then
+                    local dx = info.centroid.X - pos.X
+                    local dz = info.centroid.Z - pos.Z
+                    if math.sqrt(dx * dx + dz * dz) > CFG.teleportRange then
+                        bot.lastTeleport = now
+                        teleportToPack(info)
+                    end
+                end
+            end
+
+            attackPack(pack, info)
+        end
+    end
+
+    if CFG.autoAbilities and CFG.autoAttack and now - bot.lastAbility >= CFG.abilityTick then
+        bot.lastAbility = now
+        castAbilities()
+    end
+
+    if CFG.autoCollect and now - bot.lastCollect >= 0.4 then
+        bot.lastCollect = now
+        local ok, err = pcall(collectDrops)
+        if not ok then
+            warn("[AutoFarm] collect: " .. tostring(err))
+        end
+    end
+
+    if CFG.autoClaimQuests and now - bot.lastQuest >= 2 then
+        bot.lastQuest = now
+        local ok, err = pcall(claimReadyQuests)
+        if not ok then
+            warn("[AutoFarm] quests: " .. tostring(err))
+        end
+    end
+
+    if CFG.autoAcceptQuests and now - bot.lastAccept >= 3 then
+        bot.lastAccept = now
+        local ok, err = pcall(acceptReadyQuests)
+        if not ok then
+            warn("[AutoFarm] accept: " .. tostring(err))
+        end
+        local ok2, err2 = pcall(doQuestActions)
+        if not ok2 then
+            warn("[AutoFarm] objective: " .. tostring(err2))
+        end
+    end
+
+    if CFG.autoSummon and now - bot.lastSummon >= 5 then
+        bot.lastSummon = now
+        doSummon()
+    end
+
+    if CFG.autoReroll and now - bot.lastReroll >= 3 then
+        bot.lastReroll = now
+        doReroll()
+    end
+
+    if raidActiveBase() and now - bot.lastRaid >= 3 then
+        bot.lastRaid = now
+        local ok, err = pcall(doRaidTick)
+        if not ok then
+            warn("[AutoFarm] raid: " .. tostring(err))
+        end
+    end
+
+    if now - bot.lastShop >= 3 then
+        bot.lastShop = now
+        local ok, err = pcall(doShopTick)
+        if not ok then
+            warn("[AutoFarm] shop: " .. tostring(err))
+        end
+    end
+
+    if CFG.autoAscend and now - bot.lastAscend >= 4 then
+        bot.lastAscend = now
+        doAscend()
+    end
+
+    if CFG.autoFeed and now - bot.lastFeed >= 4 then
+        bot.lastFeed = now
+        doFeed()
+    end
+
+    if CFG.autoBoss and now - bot.lastBoss >= 5 then
+        bot.lastBoss = now
+        doBoss()
+    end
+
+    if CFG.autoOpenChest and now - bot.lastChest >= 4 then
+        bot.lastChest = now
+        local ok, err = pcall(openChests)
+        if not ok then
+            warn("[AutoFarm] chest: " .. tostring(err))
+        end
+    end
+
+    if CFG.autoDismantle and now - bot.lastDismantle >= 15 then
+        bot.lastDismantle = now
+        local ok, err = pcall(doDismantle)
+        if not ok then
+            warn("[AutoFarm] dismantle: " .. tostring(err))
+        end
+    end
+
+    if CFG.autoClaims and now - bot.lastClaim >= 10 then
+        bot.lastClaim = now
+        local ok, err = pcall(doClaims)
+        if not ok then
+            warn("[AutoFarm] claims: " .. tostring(err))
+        end
+    end
+
+    if CFG.autoEquipBest and now - bot.lastEquip >= 5 then
+        bot.lastEquip = now
+        doEquipBest()
+    end
+
+    local webhookInterval = math.clamp(CFG.webhookMinutes, 1, 60) * 60
+    if CFG.webhookEnabled and now - bot.lastWebhook >= webhookInterval then
+        bot.lastWebhook = now
+        local ok, err = pcall(trackInventory)
+        if not ok then
+            warn("[LUNAR] tracker: " .. tostring(err))
+        end
+    end
+
+    if now - bot.lastStatus >= 0.5 then
+        bot.lastStatus = now
+        updateStatus()
+    end
+end
+
+RunService.Heartbeat:Connect(function()
+    local ok, err = pcall(step)
+    if not ok then
+        warn("[AutoFarm] " .. tostring(err))
+    end
+end)
+
+local lastDeath = 0
+task.spawn(function()
+    while true do
+        local character = Players.LocalPlayer.Character or Players.LocalPlayer.CharacterAdded:Wait()
+        local humanoid = character:WaitForChild("Humanoid", 10)
+        if humanoid then
+            humanoid.Died:Connect(function()
+                local now = os.clock()
+                if now - lastDeath < 5 then
+                    return
+                end
+                lastDeath = now
+                if CFG.webhookEvents.death then
+                    sendEvent("LUNAR - Death", "Your team was defeated.", {
+                        { name = "World", value = tostring(currentWorld()), inline = true },
+                    })
+                end
+            end)
+        end
+        Players.LocalPlayer.CharacterAdded:Wait()
+    end
+end)
+
+Network.MatchResults_OutcomeBanner.OnClientEvent:Connect(function(outcome)
+    if not CFG.webhookEvents.raid or outcome == nil then
+        return
+    end
+    sendEvent("LUNAR - Raid Result", "Raid run finished.", {
+        { name = "Result", value = tostring(outcome), inline = true },
+    })
+end)
+
+--------------------------------------------------------------------------------
+-- UI
+--------------------------------------------------------------------------------
+
+local FarmLeft = Tabs.Farm:AddGroupbox({
+    Side = "Left",
+    Name = "Farm Config",
+    Description = "map, enemies, auto attack",
+    IconName = "boxes",
+})
+
+local FarmRight = Tabs.Farm:AddGroupbox({
+    Side = "Right",
+    Name = "Status",
+    Description = "live farm state",
+    IconName = "boxes",
+})
+
+FarmLeft:AddDropdown("MapDropdown", {
+    Values = MAP_IDS,
+    Default = 1,
+    Multi = false,
+    Searchable = false,
+    FormatListValue = formatMap,
+    FormatDisplayValue = formatMap,
+    Text = "Map",
+    Tooltip = "World to farm. Enemy list updates automatically.",
+    Callback = function(value)
+        CFG.map = value
+        bot.targetPack = nil
+        if value ~= "all" then
+            task.spawn(function()
+                travelToMap(value)
+            end)
+        end
+        local ids = buildEnemyIds(value)
+        task.defer(function()
+            Options.EnemyDropdown:SetValues(ids)
+            Options.EnemyDropdown:SetValue({})
+        end)
+        updateStatus()
+        Library:Notify({
+            Title = "Map",
+            Description = formatMap(value) .. " | " .. #ids .. " enemies",
+            Time = 2,
+        })
+    end,
+})
+
+FarmLeft:AddDropdown("EnemyDropdown", {
+    Values = buildEnemyIds(Options.MapDropdown.Value),
+    Multi = true,
+    Searchable = true,
+    MaxVisibleDropdownItems = 12,
+    FormatListValue = formatEnemy,
+    FormatDisplayValue = formatEnemy,
+    Text = "Enemies",
+    Tooltip = "Leave empty to farm every enemy in the selected map.",
+    Callback = function(value)
+        CFG.enemies = value
+        bot.targetPack = nil
+        updateStatus()
+    end,
+})
+
+FarmLeft:AddToggle("AutoAttackToggle", {
+    Text = "Auto Attack",
+    Default = false,
+    Callback = function(value)
+        CFG.autoAttack = value
+        Library:Notify({
+            Title = "Auto Attack",
+            Description = value and "Enabled" or "Disabled",
+            Time = 2,
+        })
+    end,
+})
+
+FarmLeft:AddToggle("AutoAbilitiesToggle", {
+    Text = "Auto Abilities",
+    Default = true,
+    Callback = function(value)
+        CFG.autoAbilities = value
+    end,
+})
+
+FarmLeft:AddToggle("RespectFocusToggle", {
+    Text = "Respect Focus",
+    Default = true,
+    Tooltip = "On: skip packs already engaged by the game. Off: re-order aggressively.",
+    Callback = function(value)
+        CFG.respectFocus = value
+    end,
+})
+
+FarmLeft:AddToggle("LockTargetToggle", {
+    Text = "Lock Target",
+    Default = true,
+    Tooltip = "On: keep hitting the same pack until it dies. Off: retarget nearest every tick.",
+    Callback = function(value)
+        CFG.lockTarget = value
+        bot.targetPack = nil
+    end,
+})
+
+FarmLeft:AddToggle("TeleportToMobsToggle", {
+    Text = "Teleport to Mobs",
+    Default = false,
+    Tooltip = "On: jump next to the target when it is out of attack range.",
+    Callback = function(value)
+        CFG.teleportToMobs = value
+        bot.targetPack = nil
+    end,
+})
+
+FarmLeft:AddSlider("TeleportRangeSlider", {
+    Text = "Teleport range (studs)",
+    Default = 20,
+    Min = 5,
+    Max = 60,
+    Rounding = 0,
+    Callback = function(value)
+        CFG.teleportRange = value
+    end,
+})
+
+FarmLeft:AddToggle("AutoCollectToggle", {
+    Text = "Auto Collect Drops",
+    Default = true,
+    Tooltip = "Claims dropped coins and items as soon as they spawn.",
+    Callback = function(value)
+        CFG.autoCollect = value
+    end,
+})
+
+FarmLeft:AddSlider("AttackTick", {
+    Text = "Attack tick (s)",
+    Default = 0.3,
+    Min = 0.1,
+    Max = 1.5,
+    Rounding = 2,
+    Callback = function(value)
+        CFG.tick = value
+    end,
+})
+
+FarmLeft:AddDivider()
+
+statusLabel = FarmLeft:AddLabel("Map: All Maps | Enemies: all | Live packs: 0", true, "FarmStatus")
+actionLabel = FarmLeft:AddLabel("Target: - | Attacks: 0 | Casts: 0 | Drops: 0", true, "FarmAction")
+
+FarmRight:AddButton({
+    Text = "Refresh state",
+    Func = function()
+        updateStatus()
+        Library:Notify({ Title = "Refreshed", Description = "Farm state updated.", Time = 2 })
+    end,
+})
+
+local InfoGroup = Tabs.Info:AddGroupbox({
+    Side = "Left",
+    Name = "LUNAR",
+    Description = "script information",
+    IconName = "gem",
+})
+
+InfoGroup:AddLabel("LUNAR", true)
+InfoGroup:AddLabel("Anime Champion X", true)
+InfoGroup:AddDivider()
+
+InfoGroup:AddLabel("Priority", true)
+InfoGroup:AddLabel("Auto Quest > Game Modes > Shop > Inventory > World Boss > Auto Farm", true)
+InfoGroup:AddDivider()
+
+InfoGroup:AddLabel("Anti AFK", true)
+InfoGroup:AddLabel("Active. The script keeps the session alive automatically.", true)
+
+--------------------------------------------------------------------------------
+-- CHESTS (inside Auto Farm tab, right side)
+--------------------------------------------------------------------------------
+
+local ChestBox = Tabs.Farm:AddGroupbox({
+    Side = "Right",
+    Name = "Chests",
+    Description = "auto open",
+    IconName = "boxes",
+})
+
+ChestBox:AddToggle("AutoChestToggle", {
+    Text = "Auto Open Chests",
+    Default = false,
+    Callback = function(value)
+        CFG.autoOpenChest = value
+    end,
+})
+
+ChestBox:AddToggle("KeyChestToggle", {
+    Text = "Open Key Chests",
+    Default = false,
+    Tooltip = "Off: only free chests. On: also spends the key when you have one.",
+    Callback = function(value)
+        CFG.openKeyChest = value
+    end,
+})
+
+ChestBox:AddButton({
+    Text = "Open now",
+    Func = function()
+        openChests()
+        updateStatus()
+    end,
+})
+chestLabel = ChestBox:AddLabel("Chests: false | Key chests: false | Opened: 0", true, "ChestStatus")
+
+--------------------------------------------------------------------------------
+-- WORLD BOSS (inside Auto Farm tab, right side)
+--------------------------------------------------------------------------------
+
+local BossBox = Tabs.Farm:AddGroupbox({
+    Side = "Right",
+    Name = "World Boss",
+    Description = "portal and challenge",
+    IconName = "swords",
+})
+
+local function formatBoss(world)
+    local okName, name = pcall(function()
+        return OverworldMode.getBossName(world)
+    end)
+    local okBoss, data = pcall(function()
+        local node = BossesFolder:FindFirstChild(world)
+        return node and require(node)
+    end)
+    local level = okBoss and data and data.level or "?"
+    return tostring(okName and name or world) .. " [lv " .. tostring(level) .. "]"
+end
+
+BossBox:AddDropdown("OverworldBosses", {
+    Values = WORLD_ORDER,
+    Default = 1,
+    Multi = false,
+    Searchable = false,
+    FormatListValue = formatBoss,
+    FormatDisplayValue = formatBoss,
+    Text = "Overworld Bosses",
+    Tooltip = "Travels to the world, repairs the boss gate if needed, then challenges the boss.",
+    Callback = function(value)
+        CFG.bossTarget = value
+        updateStatus()
+    end,
+})
+
+BossBox:AddToggle("AutoBossToggle", {
+    Text = "Auto Boss",
+    Default = false,
+    Tooltip = "Runs the portal repair and challenge every 5 seconds.",
+    Callback = function(value)
+        CFG.autoBoss = value
+    end,
+})
+
+BossBox:AddButton({
+    Text = "Challenge boss now",
+    Func = function()
+        doBoss()
+        updateStatus()
+    end,
+})
+bossLabel = BossBox:AddLabel("Boss: Galactic Emperor | Portal: locked | In world: false | Actions: 0", true, "BossStatus")
+
+--------------------------------------------------------------------------------
+-- AUTO CLAIM (inside Auto Farm tab, right side)
+--------------------------------------------------------------------------------
+
+local FarmClaim = Tabs.Farm:AddGroupbox({
+    Side = "Right",
+    Name = "Quest Claim",
+    Description = "auto turn-in",
+    IconName = "boxes",
+})
+
+FarmClaim:AddToggle("AutoClaimQuestsToggle", {
+    Text = "Auto Claim Quests",
+    Default = false,
+    Tooltip = "Turns in every quest whose objectives are already complete.",
+    Callback = function(value)
+        CFG.autoClaimQuests = value
+    end,
+})
+
+FarmClaim:AddToggle("AutoClaimDailyToggle", {
+    Text = "Auto Claim Daily Bonus",
+    Default = true,
+    Callback = function(value)
+        CFG.autoClaimDaily = value
+    end,
+})
+
+FarmClaim:AddButton({
+    Text = "Claim now",
+    Func = function()
+        claimReadyQuests()
+        updateStatus()
+    end,
+})
+questLabel = FarmClaim:AddLabel("Accepted: 0 | Claimed: 0 | Auto: false", true, "QuestStatus")
+
+--------------------------------------------------------------------------------
+-- AUTO QUEST (NPC offers)
+--------------------------------------------------------------------------------
+
+local QuestAuto = Tabs.Features:AddGroupbox({
+    Side = "Left",
+    Name = "Auto Quest",
+    Description = "accept NPC missions",
+    IconName = "boxes",
+})
+
+QuestAuto:AddToggle("AutoAcceptQuestsToggle", {
+    Text = "Auto Accept NPC Quests",
+    Default = false,
+    Tooltip = "Accepts every available mission from NPCs in all maps.",
+    Callback = function(value)
+        CFG.autoAcceptQuests = value
+    end,
+})
+
+QuestAuto:AddToggle("AutoQuestTargetingToggle", {
+    Text = "Farm Objective Enemies",
+    Default = true,
+    Tooltip = "Overrides the farm filters and hunts the enemy the current objective asks for.",
+    Callback = function(value)
+        CFG.autoQuestTargeting = value
+        activeObjective = nil
+    end,
+})
+
+QuestAuto:AddButton({
+    Text = "Accept now",
+    Func = function()
+        acceptReadyQuests()
+        updateStatus()
+    end,
+})
+
+
+--------------------------------------------------------------------------------
+-- CLAIMS
+--------------------------------------------------------------------------------
+
+local ClaimsBox = Tabs.Features:AddGroupbox({
+    Side = "Right",
+    Name = "Rewards",
+    Description = "passes and gifts",
+    IconName = "boxes",
+})
+
+ClaimsBox:AddToggle("AutoClaimsToggle", {
+    Text = "Auto Claim Rewards",
+    Default = false,
+    Tooltip = "Season pass rewards, countdown packs and gifts.",
+    Callback = function(value)
+        CFG.autoClaims = value
+    end,
+})
+
+ClaimsBox:AddButton({
+    Text = "Claim now",
+    Func = function()
+        doClaims()
+        updateStatus()
+    end,
+})
+claimsLabel = ClaimsBox:AddLabel("Claims: false | Done: 0", true, "ClaimStatus")
+
+--------------------------------------------------------------------------------
+-- SUMMON
+--------------------------------------------------------------------------------
+
+local SummonLeft = Tabs.SummonEquip:AddGroupbox({
+    Side = "Left",
+    Name = "Banner Pull",
+    Description = "gems into units",
+    IconName = "user",
+})
+
+local SummonRight = Tabs.SummonEquip:AddGroupbox({
+    Side = "Right",
+    Name = "Summon Status",
+    Description = "pull counters",
+    IconName = "user",
+})
+
+local bannerIds = BannerRules.orderedIds() or {}
+if #bannerIds == 0 then bannerIds = { "alien", "pirate", "ninja", "city" } end
+
+SummonLeft:AddDropdown("BannerDropdown", {
+    Values = bannerIds,
+    Default = 1,
+    Multi = false,
+    Text = "Banner",
+    Tooltip = "Alien, Pirate, Ninja and Curse City banners.",
+    Callback = function(value)
+        CFG.banner = value
+        updateStatus()
+    end,
+})
+
+SummonLeft:AddDropdown("PullCountDropdown", {
+    Values = { 1, 10 },
+    Default = 1,
+    Multi = false,
+    FormatDisplayValue = function(value) return tostring(value) .. "x" end,
+    Text = "Pull count",
+    Callback = function(value)
+        CFG.pullCount = value
+        updateStatus()
+    end,
+})
+
+SummonLeft:AddDropdown("BoostDropdown", {
+    Values = { "None", "Lucky", "SuperLucky" },
+    Default = 1,
+    Multi = false,
+    Text = "Luck boost",
+    Callback = function(value)
+        CFG.summonBoost = value
+    end,
+})
+
+SummonLeft:AddToggle("AutoSummonToggle", {
+    Text = "Auto Summon",
+    Default = false,
+    Tooltip = "Pulls every 5 seconds while on.",
+    Callback = function(value)
+        CFG.autoSummon = value
+    end,
+})
+
+SummonRight:AddButton({
+    Text = "Pull now",
+    Func = function()
+        doSummon()
+        updateStatus()
+    end,
+})
+summonLabel = SummonRight:AddLabel("Pulls: 0 | Banner: alien | Count: 1", true, "SummonStatus")
+
+--------------------------------------------------------------------------------
+-- AUTO EQUIP
+--------------------------------------------------------------------------------
+
+local EquipBox = Tabs.SummonEquip:AddGroupbox({
+    Side = "Right",
+    Name = "Auto Equip",
+    Description = "best team",
+    IconName = "sparkles",
+})
+
+EquipBox:AddToggle("AutoEquipToggle", {
+    Text = "Auto Equip Best Champions",
+    Default = false,
+    Tooltip = "Keeps the strongest available team equipped.",
+    Callback = function(value)
+        CFG.autoEquipBest = value
+    end,
+})
+
+EquipBox:AddButton({
+    Text = "Equip best now",
+    Func = function()
+        doEquipBest()
+        updateStatus()
+    end,
+})
+equipLabel = EquipBox:AddLabel("Auto equip: false | Changes: 0", true, "EquipStatus")
+
+--------------------------------------------------------------------------------
+-- DISMANTLE
+--------------------------------------------------------------------------------
+
+local DismantleBox = Tabs.SummonEquip:AddGroupbox({
+    Side = "Left",
+    Name = "Auto Dismantle",
+    Description = "clean inventory",
+    IconName = "sparkles",
+})
+
+local RARITY_IDS = RarityConfig.ORDER or {}
+
+DismantleBox:AddDropdown("DismantleRarities", {
+    Values = RARITY_IDS,
+    Default = { Common = true, Rare = true },
+    Multi = true,
+    Text = "Dismantle rarities",
+    Tooltip = "Only duplicates of these rarities are removed. Equipped and shiny champions are kept.",
+    Callback = function(value)
+        CFG.dismantleRarities = value
+    end,
+})
+
+DismantleBox:AddToggle("AutoDismantleToggle", {
+    Text = "Auto Dismantle",
+    Default = false,
+    Callback = function(value)
+        CFG.autoDismantle = value
+    end,
+})
+
+DismantleBox:AddButton({
+    Text = "Dismantle now",
+    Func = function()
+        doDismantle()
+        updateStatus()
+    end,
+})
+dismantleLabel = DismantleBox:AddLabel("Dismantle: false | Removed: 0", true, "DismantleStatus")
+
+--------------------------------------------------------------------------------
+-- GAME MODES (raids, one sub-tab per raid base)
+--------------------------------------------------------------------------------
+
+local BOON_IDS = {}
+local okBoons, boons = pcall(function()
+    return RaidRun.getBoonIds()
+end)
+if okBoons and boons then
+    for _, id in pairs(boons) do
+        BOON_IDS[#BOON_IDS + 1] = id
+    end
+end
+table.sort(BOON_IDS)
+if #BOON_IDS == 0 then
+    BOON_IDS = { "second_wind" }
+end
+table.insert(BOON_IDS, 1, "Auto")
+
+for _, base in ipairs(RAID_BASES) do
+    local baseName = base == "marines" and "Marines" or "Curse City"
+    local box = Tabs.GameModes:AddGroupbox({
+        Side = "Left",
+        Name = baseName .. " Raid",
+        Description = "multi tier",
+        IconName = "boxes",
+    })
+
+    local left = box
+    local right = box
+
+    local tierIds = {}
+    for tier = 1, 8 do
+        tierIds[#tierIds + 1] = tier
+    end
+
+    left:AddDropdown("RaidTier_" .. base, {
+        Values = tierIds,
+        Default = 1,
+        Multi = false,
+        FormatListValue = function(value)
+            return "Tier " .. value .. " [lv " .. (20 + (value - 1) * 5) .. "]"
+        end,
+        FormatDisplayValue = function(value)
+            return "Tier " .. value .. " [lv " .. (20 + (value - 1) * 5) .. "]"
+        end,
+        Text = "Game Modes",
+        Tooltip = baseName .. " raid tier. Tiers above the unlocked one are refused by the game.",
+        Callback = function(value)
+            CFG.raidTiers[base] = value
+            updateStatus()
+        end,
+    })
+
+    left:AddDropdown("RaidCard_" .. base, {
+        Values = BOON_IDS,
+        Default = 1,
+        Multi = false,
+        Searchable = true,
+        Text = "Vote card",
+        Callback = function(value)
+            CFG.raidCards[base] = value
+        end,
+    })
+
+    left:AddToggle("AutoRaid_" .. base, {
+        Text = "Auto Raid - " .. baseName,
+        Default = false,
+        Tooltip = "Chooses this raid, readies the lobby, and advances stages.",
+        Callback = function(value)
+            CFG.raidEnabled[base] = value
+            if value then
+                for _, other in ipairs(RAID_BASES) do
+                    if other ~= base then
+                        CFG.raidEnabled[other] = false
+                    end
+                end
+            end
+        end,
+    })
+
+    left:AddButton({
+        Text = "Start / Ready now",
+        Func = function()
+            doRaidTick(base)
+            updateStatus()
+        end,
+    })
+
+    raidLabels[base] = right:AddLabel("Tier 1 | Enabled: false | In lobby: false | Intermission: false | Starts: 0", true, "RaidStatus_" .. base)
+end
+
+--------------------------------------------------------------------------------
+-- TRAITS
+--------------------------------------------------------------------------------
+
+local TraitLeft = Tabs.Inventory:AddGroupbox({
+    Side = "Left",
+    Name = "Trait Reroll",
+    Description = "roll unit traits",
+    IconName = "settings",
+})
+
+local TraitRight = Tabs.Inventory:AddGroupbox({
+    Side = "Right",
+    Name = "Trait Status",
+    Description = "current trait",
+    IconName = "settings",
+})
+
+local rosterUids = ownedChampionUids
+
+local traitNames = TraitDefs.ids() or {}
+table.sort(traitNames)
+table.insert(traitNames, 1, "None")
+
+TraitLeft:AddDropdown("ChampionDropdown", {
+    Values = rosterUids(),
+    Default = 1,
+    Multi = false,
+    Searchable = true,
+    FormatListValue = formatChampion,
+    FormatDisplayValue = formatChampion,
+    Text = "Champion",
+    Callback = function(value)
+        CFG.traitUid = value ~= "-" and value or nil
+        updateStatus()
+    end,
+})
+
+TraitLeft:AddDropdown("TraitSlotDropdown", {
+    Values = { "1", "2" },
+    Default = 1,
+    Multi = false,
+    Text = "Trait slot",
+    Callback = function(value)
+        CFG.traitSlot = value
+        updateStatus()
+    end,
+})
+
+TraitLeft:AddDropdown("TraitTargetDropdown", {
+    Values = traitNames,
+    Default = 1,
+    Multi = false,
+    Searchable = true,
+    Text = "Stop when",
+    Tooltip = "None keeps rerolling forever.",
+    Callback = function(value)
+        CFG.traitTarget = value
+        updateStatus()
+    end,
+})
+
+TraitLeft:AddToggle("AutoRerollToggle", {
+    Text = "Auto Reroll Trait",
+    Default = false,
+    Tooltip = "Rerolls every 3 seconds until the target trait appears.",
+    Callback = function(value)
+        CFG.autoReroll = value
+    end,
+})
+
+TraitRight:AddButton({
+    Text = "Refresh champions",
+    Func = function()
+        Options.ChampionDropdown:SetValues(rosterUids())
+        updateStatus()
+    end,
+})
+
+TraitRight:AddButton({
+    Text = "Reroll now",
+    Func = function()
+        doReroll()
+        updateStatus()
+    end,
+})
+traitLabel = TraitRight:AddLabel("Rerolls: 0 | Champion: - | Slot 1: - | Target: None", true, "TraitStatus")
+
+
+--------------------------------------------------------------------------------
+-- SHOP
+--------------------------------------------------------------------------------
+
+local function formatShopOffer(merchantId, index)
+    index = tonumber(index) or 1
+    local catalog = MerchantCatalog.get(merchantId)
+    local offer = catalog and catalog.offers[index]
+    if not offer then
+        return "Select item"
+    end
+    local ok, def = pcall(function()
+        return ItemDefs.get(offer.itemId)
+    end)
+    local name = (ok and def and def.displayName) or offer.itemId
+    return name .. " | " .. tostring(offer.price) .. " " .. tostring(catalog.currencyId)
+end
+
+for _, merchantId in ipairs(SHOP_IDS) do
+    local catalog = MerchantCatalog.get(merchantId)
+    local displayName = catalog and catalog.displayName or merchantId
+    local box = Tabs.Shop:AddGroupbox({
+        Side = "Left",
+        Name = displayName,
+        Description = "auto buy",
+        IconName = "boxes",
+    })
+
+    local offerIndexes = {}
+    if catalog then
+        for index in ipairs(catalog.offers) do
+            offerIndexes[#offerIndexes + 1] = index
+        end
+    end
+
+    box:AddDropdown("ShopOffer_" .. merchantId, {
+        Values = #offerIndexes > 0 and offerIndexes or { 1 },
+        Default = 1,
+        Multi = false,
+        FormatListValue = function(value)
+            return formatShopOffer(merchantId, value)
+        end,
+        FormatDisplayValue = function(value)
+            return formatShopOffer(merchantId, value)
+        end,
+        Text = "Item",
+        Tooltip = "Offer from " .. displayName .. ".",
+        Callback = function(value)
+            CFG.shopOffer[merchantId] = value
+            updateStatus()
+        end,
+    })
+
+    box:AddSlider("ShopQty_" .. merchantId, {
+        Text = "Quantity",
+        Default = 1,
+        Min = 1,
+        Max = 10,
+        Rounding = 0,
+        Callback = function(value)
+            CFG.shopQty = math.floor(value)
+        end,
+    })
+
+    box:AddToggle("AutoBuy_" .. merchantId, {
+        Text = "Auto Buy " .. displayName,
+        Default = false,
+        Tooltip = "Buys the selected offer every 3 seconds when you can afford it.",
+        Callback = function(value)
+            CFG.shopEnabled[merchantId] = value
+        end,
+    })
+
+    shopLabels[merchantId] = box:AddLabel("Enabled: false | " .. tostring(catalog and catalog.currencyId or "?") .. ": 0 | Purchases: 0", true, "ShopStatus_" .. merchantId)
+end
+
+--------------------------------------------------------------------------------
+-- INVENTORY
+--------------------------------------------------------------------------------
+
+local AscendBox = Tabs.Inventory:AddGroupbox({
+    Side = "Left",
+    Name = "Ascend / Fuse",
+    Description = "star up champions",
+    IconName = "sparkles",
+})
+
+local FeedBox = Tabs.Inventory:AddGroupbox({
+    Side = "Right",
+    Name = "Auto Feed",
+    Description = "fruits into xp",
+    IconName = "utensils",
+})
+
+AscendBox:AddDropdown("AscendChampion", {
+    Values = ownedChampionUids(),
+    Default = 1,
+    Multi = false,
+    Searchable = true,
+    FormatListValue = formatChampion,
+    FormatDisplayValue = formatChampion,
+    Text = "Champion",
+    Tooltip = "Target champion for the star up.",
+    Callback = function(value)
+        CFG.ascendTarget = value ~= "-" and value or nil
+        updateStatus()
+    end,
+})
+
+AscendBox:AddToggle("AutoAscendToggle", {
+    Text = "Auto Ascend / Fuse",
+    Default = false,
+    Tooltip = "Auto-fills material champions and fuses them into the target.",
+    Callback = function(value)
+        CFG.autoAscend = value
+    end,
+})
+
+AscendBox:AddButton({
+    Text = "Ascend now",
+    Func = function()
+        doAscend()
+        updateStatus()
+    end,
+})
+ascendLabel = AscendBox:AddLabel("Target: - | Ascend: false | Done: 0", true, "AscendStatus")
+
+FeedBox:AddDropdown("FeedChampion", {
+    Values = ownedChampionUids(),
+    Default = 1,
+    Multi = false,
+    Searchable = true,
+    FormatListValue = formatChampion,
+    FormatDisplayValue = formatChampion,
+    Text = "Champion",
+    Tooltip = "Champion that receives the fruit XP.",
+    Callback = function(value)
+        CFG.feedTarget = value ~= "-" and value or nil
+        updateStatus()
+    end,
+})
+
+FeedBox:AddToggle("AutoFeedToggle", {
+    Text = "Auto Feed Champions",
+    Default = false,
+    Tooltip = "Feeds every feedable fruit in your inventory to the target.",
+    Callback = function(value)
+        CFG.autoFeed = value
+    end,
+})
+
+FeedBox:AddButton({
+    Text = "Feed now",
+    Func = function()
+        doFeed()
+        updateStatus()
+    end,
+})
+feedLabel = FeedBox:AddLabel("Target: - | Feed: false | Done: 0", true, "FeedStatus")
+
+
+CFG.ascendTarget = Options.AscendChampion.Value
+CFG.feedTarget = Options.FeedChampion.Value
+
+--------------------------------------------------------------------------------
+-- WEBHOOKS
+--------------------------------------------------------------------------------
+
+local WebhookBox = Tabs.Webhooks:AddGroupbox({
+    Side = "Left",
+    Name = "Inventory Tracker",
+    Description = "webhook reports",
+    IconName = "webhook",
+})
+
+WebhookBox:AddInput("WebhookUrl", {
+    Default = "",
+    Numeric = false,
+    Finished = false,
+    ClearTextOnFocus = false,
+    Text = "Webhook URL",
+    Placeholder = "https://discord.com/api/webhooks/...",
+    Callback = function(value)
+        CFG.webhookUrl = value
+        updateStatus()
+    end,
+})
+
+WebhookBox:AddSlider("WebhookInterval", {
+    Text = "Interval (minutes)",
+    Default = 5,
+    Min = 1,
+    Max = 60,
+    Rounding = 0,
+    Tooltip = "How often the tracker checks and reports changes.",
+    Callback = function(value)
+        CFG.webhookMinutes = math.floor(value)
+    end,
+})
+
+local TRACK_IDS = ItemDefs.ids() or {}
+table.sort(TRACK_IDS)
+
+WebhookBox:AddDropdown("TrackedItems", {
+    Values = TRACK_IDS,
+    Multi = true,
+    Searchable = true,
+    MaxVisibleDropdownItems = 12,
+    FormatListValue = itemName,
+    FormatDisplayValue = itemName,
+    Text = "Track items",
+    Tooltip = "Leave empty to track every item.",
+    Callback = function(value)
+        CFG.trackedItems = value
+    end,
+})
+
+WebhookBox:AddToggle("WebhookToggle", {
+    Text = "Inventory Tracker",
+    Default = false,
+    Tooltip = "Reports inventory and champion changes to the webhook.",
+    Callback = function(value)
+        CFG.webhookEnabled = value
+        if value then
+            itemSnapshot = nil
+            championSnapshot = nil
+        end
+    end,
+})
+
+WebhookBox:AddButton({
+    Text = "Test webhook",
+    Func = function()
+        local items = Fusion.peek(ClientDataService.Fusion.Items) or {}
+        local fields = sessionFields()
+        fields[#fields + 1] = { name = "Status", value = "Connected and working", inline = true }
+        fields[#fields + 1] = { name = "Interval", value = CFG.webhookMinutes .. " min", inline = true }
+
+        local tracked = {}
+        if next(CFG.trackedItems) == nil then
+            for id in pairs(items) do
+                tracked[#tracked + 1] = id
+            end
+        else
+            for id in pairs(CFG.trackedItems) do
+                tracked[#tracked + 1] = id
+            end
+        end
+        table.sort(tracked)
+
+        local lines = {}
+        for _, id in ipairs(tracked) do
+            local name = itemName(id)
+            local amount = tostring(items[id] or 0)
+            lines[#lines + 1] = name .. ": " .. amount
+        end
+
+        if #lines > 0 then
+            fields[#fields + 1] = {
+                name = "Tracking (" .. #lines .. " items)",
+                value = table.concat(lines, "\n"),
+                inline = false,
+            }
+        else
+            fields[#fields + 1] = {
+                name = "Tracking",
+                value = "No items selected. All items will be tracked.",
+                inline = false,
+            }
+        end
+
+        local ok, reason = sendWebhookEmbed(
+            "LUNAR - Test",
+            "Webhook connection is working. Tracking summary below.",
+            fields,
+            10181046
+        )
+        Library:Notify({
+            Title = "Test webhook",
+            Description = ok and "Sent successfully." or tostring(reason),
+            Time = 3,
+        })
+        updateStatus()
+    end,
+})
+
+WebhookBox:AddButton({
+    Text = "Send snapshot now",
+    Func = function()
+        itemSnapshot = nil
+        championSnapshot = nil
+        trackInventory()
+        updateStatus()
+    end,
+})
+
+webhookLabel = WebhookBox:AddLabel("Tracker: false | URL: empty | Sent: 0", true, "WebhookStatus")
+
+--------------------------------------------------------------------------------
+-- WEBHOOK EVENTS
+--------------------------------------------------------------------------------
+
+local EventBox = Tabs.Webhooks:AddGroupbox({
+    Side = "Right",
+    Name = "Events",
+    Description = "report triggers",
+    IconName = "webhook",
+})
+
+for _, eventName in ipairs({ "summon", "boss", "death", "raid", "purchase" }) do
+    EventBox:AddToggle("WebhookEvent_" .. eventName, {
+        Text = "Report " .. eventName,
+        Default = true,
+        Callback = function(value)
+            CFG.webhookEvents[eventName] = value
+        end,
+    })
+end
+
+--------------------------------------------------------------------------------
+-- UI SETTINGS (kept from template)
+--------------------------------------------------------------------------------
+
+local MenuGroup = Tabs["UI Settings"]:AddGroupbox({
+    Side = "Left",
+    Name = "Menu",
+    IconName = "wrench",
+})
+
+MenuGroup:AddToggle("KeybindMenuOpen", {
+    Default = Library.KeybindFrame.Visible,
+    Text = "Open Keybind Menu",
+    Callback = function(value)
+        Library.KeybindFrame.Visible = value
+    end,
+})
+MenuGroup:AddToggle("ShowCustomCursor", {
+    Text = "Custom Cursor",
+    Default = Library.ShowCustomCursor,
+    Callback = function(value)
+        Library.ShowCustomCursor = value
+    end,
+})
+MenuGroup:AddToggle("AlwaysOnTop", {
+    Text = "Always On Top",
+    Default = Window.AlwaysOnTop,
+    Callback = function(value)
+        Window:SetAlwaysOnTop(value)
+    end,
+})
+MenuGroup:AddDropdown("NotificationSide", {
+    Values = { "Left", "Right" },
+    Default = "Right",
+    Text = "Notification Side",
+    Callback = function(value)
+        Library:SetNotifySide(value)
+    end,
+})
+MenuGroup:AddDropdown("DPIDropdown", {
+    Values = { "50%", "75%", "100%", "125%", "150%", "175%", "200%" },
+    Default = "100%",
+    Text = "DPI Scale",
+    Callback = function(value)
+        value = value:gsub("%%", "")
+        Library:SetDPIScale(tonumber(value))
+    end,
+})
+MenuGroup:AddSlider("UICornerSlider", {
+    Text = "Corner Radius",
+    Default = Library.CornerRadius,
+    Min = 0,
+    Max = 20,
+    Rounding = 0,
+    Callback = function(value)
+        Window:SetCornerRadius(value)
+    end,
+})
+MenuGroup:AddDivider()
+MenuGroup:AddLabel("Menu bind")
+    :AddKeyPicker("MenuKeybind", { Default = "RightShift", NoUI = true, Text = "Menu keybind" })
+MenuGroup:AddButton("Unload", function()
+    Library:Unload()
+end)
+
+Library.ToggleKeybind = Options.MenuKeybind
+
+ThemeManager:SetLibrary(Library)
+SaveManager:SetLibrary(Library)
+
+SaveManager:IgnoreThemeSettings()
+SaveManager:SetIgnoreIndexes({ "MenuKeybind" })
+
+ThemeManager:SetFolder("MyScriptHub")
+SaveManager:SetFolder("MyScriptHub/AnimeChampionX")
+SaveManager:SetSubFolder("autofarm")
+
+SaveManager:BuildConfigSection(Tabs["UI Settings"])
+ThemeManager:ApplyToTab(Tabs["UI Settings"])
+SaveManager:LoadAutoloadConfig()
+
+updateStatus()
