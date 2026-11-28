@@ -278,7 +278,7 @@ local CFG = {
     shopQty = 1,
     autoRaidVote = true,
     autoNextStage = false,
-    autoRetryRaid = false,
+    autoRetryRaid = true,
     chestPriority = true,
     chestRetryDelay = 4,
     killReinforcementPhone = true,
@@ -1154,6 +1154,7 @@ local function doRaidTick(base)
     end
 
     local tier = CFG.raidTiers[base] or 1
+    table.clear(openedChestIds)
     pcall(function()
         Network.Lobby_SetChosenChallenge:FireServer(base, tier)
     end)
@@ -1594,6 +1595,8 @@ sendEvent = function(title, description, fields)
     sendWebhookEmbed(title, description, all, 10181046)
 end
 
+local openedChestIds = {}
+
 openChests = function()
     local items = Fusion.peek(ClientDataService.Fusion.Items) or {}
     local myId = tostring(Players.LocalPlayer.UserId)
@@ -1602,7 +1605,7 @@ openChests = function()
     for _, obj in ipairs(workspace:GetDescendants()) do
         if obj:IsA("Model") or obj:IsA("BasePart") then
             local chestId = obj:GetAttribute("ChestId")
-            if chestId then
+            if chestId and not openedChestIds[chestId] then
                 local claimants = tostring(obj:GetAttribute(ChestClaimants.ATTRIBUTE) or "")
                 if not claimants:find(myId, 1, true) then
                     local keyItem = obj:GetAttribute(ChestClaimants.KEY_ATTRIBUTE)
@@ -1614,6 +1617,7 @@ openChests = function()
                             Network.OpenChest:FireServer(chestId)
                         end)
                         if ok then
+                            openedChestIds[chestId] = true
                             bot.chests += 1
                             attempted += 1
                         end
@@ -2072,17 +2076,21 @@ local function step()
     end
 
     if now - bot.lastRaid >= 3 then
-        if Fusion.peek(UIGlobals.GamemodeId) == "raid" then
-            bot.lastRaid = now
-            local ok, err = pcall(doRaidIntermission)
-            if not ok then
-                warn("[AutoFarm] raid intermission: " .. tostring(err))
-            end
-        elseif raidActiveBase() then
+        local resultsOpen = Fusion.peek(ClientMatchResultsService.HasMatchResults)
+            or Fusion.peek(ClientMatchResultsService.IsOpen)
+        local inRaid = Fusion.peek(UIGlobals.GamemodeId) == "raid"
+
+        if resultsOpen or raidActiveBase() then
             bot.lastRaid = now
             local ok, err = pcall(doRaidTick)
             if not ok then
                 warn("[AutoFarm] raid: " .. tostring(err))
+            end
+        elseif inRaid then
+            bot.lastRaid = now
+            local ok, err = pcall(doRaidIntermission)
+            if not ok then
+                warn("[AutoFarm] raid intermission: " .. tostring(err))
             end
         end
     end
