@@ -176,11 +176,28 @@ local function formatEnemy(id)
     return info.label .. " [" .. info.world .. "]"
 end
 
+
+local Players = game:GetService("Players")
+local VirtualUser = game:GetService("VirtualUser")
+local pl = Players.LocalPlayer
+
+if getgenv().CleanAntiAfkConn then
+    pcall(function() getgenv().CleanAntiAfkConn:Disconnect() end)
+    getgenv().CleanAntiAfkConn = nil
+end
+
+getgenv().CleanAntiAfkConn = pl.Idled:Connect(function()
+    pcall(function()
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton2(Vector2.new())
+    end)
+end)
+
+
 --------------------------------------------------------------------------------
 -- ATTACK DRIVER
 --------------------------------------------------------------------------------
 
-local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 
@@ -292,6 +309,8 @@ local CFG = {
     webhookEvents = { summon = true, boss = true, death = true, raid = true, purchase = true },
     autoOpenChest = false,
     openKeyChest = false,
+    autoSpiritChest = false,
+    spiritChestRespawn = 300,
     autoDismantle = false,
     dismantleRarities = { Common = true, Rare = true },
     autoClaims = false,
@@ -325,6 +344,7 @@ local bot = {
     equips = 0,
     webhooks = 0,
     chests = 0,
+    spiritChests = 0,
     dismantles = 0,
     claims = 0,
     retries = 0,
@@ -359,6 +379,7 @@ local bot = {
     lastEquip = 0,
     lastWebhook = 0,
     lastChest = 0,
+    lastSpiritChest = 0,
     lastDismantle = 0,
     lastClaim = 0,
     lastRetry = 0,
@@ -377,69 +398,6 @@ local itemName
 local chooseBoon
 local sessionStart = os.time()
 local iconCache = {}
-
--- Anti AFK: input pulses every 30s + a real jump every 10 minutes.
-local ANTI_AFK_JUMP_SECONDS = 600
-local lastAfkJump = os.time()
-local antiAfkJumps = 0
-local antiAfkFirstJump = false
-
-local function doAfkJump(manual)
-    local character = Players.LocalPlayer.Character
-    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-    if humanoid then
-        pcall(function()
-            humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
-        end)
-    end
-    pcall(function()
-        if type(keyclick) == "function" then
-            keyclick(Enum.KeyCode.Space.Value)
-        end
-    end)
-    antiAfkJumps += 1
-    lastAfkJump = os.time()
-
-    if not antiAfkFirstJump then
-        antiAfkFirstJump = true
-    end
-    Library:Notify({
-        Title = "Anti AFK",
-        Description = (manual and "Test jump" or "Jump") .. " performed (" .. antiAfkJumps .. ")",
-        Time = 3,
-    })
-end
-
-local function antiAfkPulse()
-    pcall(function()
-        if type(keyclick) == "function" then
-            keyclick(Enum.KeyCode.V.Value)
-        end
-    end)
-    pcall(function()
-        if type(mousemoverel) == "function" then
-            mousemoverel(1, 0)
-        end
-    end)
-    pcall(function()
-        Network.AfkExit:FireServer()
-    end)
-
-    if os.time() - lastAfkJump >= ANTI_AFK_JUMP_SECONDS then
-        doAfkJump(false)
-    end
-end
-
-task.spawn(function()
-    while true do
-        task.wait(30)
-        antiAfkPulse()
-    end
-end)
-
-Players.LocalPlayer.Idled:Connect(function()
-    antiAfkPulse()
-end)
 
 -- Queue On Teleport: re-executes the hub after the game moves you.
 local QUEUE_SCRIPT = 'loadstring(game:HttpGet("https://api.jnkie.com/api/v1/luascripts/public/adff9b33e46197721a37f4d1ad509d418db5cfb1f4899c166f10781be92b5389/download"))()'
@@ -485,7 +443,11 @@ local sessionUptime
 local currentWorld
 local BOON_PRIORITY
 local openChests
+local openSpiritChest
+local spiritBossRespawn
+local maxPullCount
 local openedChestIds = {}
+local openedSpiritChests = {}
 local raidActiveBase
 
 local function matchesFilter(pack, info)
@@ -706,7 +668,8 @@ local function updateStatus()
         questLabel:SetText("Accepted: " .. bot.accepted .. " | Claimed: " .. bot.quests .. " | Target: " .. targetText)
     end
     if summonLabel then
-        summonLabel:SetText("Pulls: " .. bot.summons .. " | Banner: " .. CFG.banner .. " | Count: " .. CFG.pullCount)
+        summonLabel:SetText("Pulls: " .. bot.summons .. " | Banner: " .. CFG.banner
+            .. " | Count: " .. CFG.pullCount .. " | Max: " .. maxPullCount())
     end
     for _, base in ipairs(RAID_BASES) do
         local label = raidLabels[base]
@@ -746,7 +709,14 @@ local function updateStatus()
     end
 
     if chestLabel then
-        chestLabel:SetText("Chests: " .. tostring(CFG.autoOpenChest) .. " | Key chests: " .. tostring(CFG.openKeyChest) .. " | Opened: " .. bot.chests)
+        local respawn = spiritBossRespawn and spiritBossRespawn() or nil
+        local respawnText = respawn and string.format("%02d:%02d",
+            math.floor(respawn / 60), math.floor(respawn % 60)) or "?"
+        chestLabel:SetText("Chests: " .. tostring(CFG.autoOpenChest)
+            .. " | Spirit: " .. tostring(CFG.autoSpiritChest)
+            .. " | Spirit chests: " .. bot.spiritChests
+            .. " | Respawn: " .. respawnText
+            .. " | Opened: " .. bot.chests)
     end
     if dismantleLabel then
         dismantleLabel:SetText("Dismantle: " .. tostring(CFG.autoDismantle) .. " | Removed: " .. bot.dismantles)
@@ -897,17 +867,22 @@ local function acceptReadyQuests()
     end
 end
 
+maxPullCount = function()
+    return 20
+end
+
 local function doSummon()
     local boost = CFG.summonBoost ~= "None" and CFG.summonBoost or nil
+    local count = math.clamp(tonumber(CFG.pullCount) or 1, 1, maxPullCount())
     local ok, result = pcall(function()
-        return Network.PullFromBanner:InvokeServer(CFG.banner, CFG.pullCount, boost)
+        return Network.PullFromBanner:InvokeServer(CFG.banner, count, boost)
     end)
     if ok then
         bot.summons += 1
         if CFG.webhookEvents.summon then
             sendEvent("LUNAR - Summon", "Banner pull completed.", {
                 { name = "Banner", value = CFG.banner, inline = true },
-                { name = "Pulls", value = tostring(CFG.pullCount), inline = true },
+                { name = "Pulls", value = tostring(count), inline = true },
                 { name = "Rewards", value = type(result) == "table" and (#result .. " items") or "ok", inline = true },
             })
         end
@@ -1648,6 +1623,117 @@ openChests = function()
     return attempted
 end
 
+spiritBossRespawn = function()
+    local respawnAttr = OverworldMode.BossRespawnAtAttribute
+    local campAttr = OverworldMode.BossCampAttribute
+    local ok, descendants = pcall(function()
+        return workspace:GetDescendants()
+    end)
+    if not ok or type(descendants) ~= "table" then
+        return nil
+    end
+    for _, obj in ipairs(descendants) do
+        if obj:GetAttribute(campAttr) == "spirit_user" then
+            local at = obj:GetAttribute(respawnAttr)
+            if type(at) == "number" then
+                local okTime, now = pcall(function()
+                    return workspace:GetServerTimeNow()
+                end)
+                return math.max(0, at - (okTime and now or os.time()))
+            end
+        end
+    end
+    return nil
+end
+
+openSpiritChest = function()
+    local opened = 0
+    local ok, descendants = pcall(function()
+        return workspace:GetDescendants()
+    end)
+    if not ok or type(descendants) ~= "table" then
+        return 0
+    end
+
+    local tagged = {}
+    pcall(function()
+        tagged = game:GetService("CollectionService"):GetTagged("Chest")
+    end)
+    for _, obj in ipairs(tagged) do
+        descendants[#descendants + 1] = obj
+    end
+
+    local function tryOpen(obj)
+        if not (obj:IsA("Model") or obj:IsA("BasePart")) then
+            return false
+        end
+        local chestId = obj:GetAttribute("ChestId")
+        local key = chestId or obj:GetFullName()
+        if openedSpiritChests[key] or (chestId and openedChestIds[chestId]) then
+            return false
+        end
+        local claimants = tostring(obj:GetAttribute(ChestClaimants.ATTRIBUTE) or "")
+        if claimants ~= ""
+            and not ChestClaimants.mayClaim(claimants, Players.LocalPlayer.UserId) then
+            return false
+        end
+
+        local prompt
+        for _, child in ipairs(obj:GetDescendants()) do
+            if child:IsA("ProximityPrompt") then
+                local text = tostring(child.ObjectText or "") .. " "
+                    .. tostring(child.ActionText or "")
+                if text:lower():find("chest", 1, true) or text:lower():find("open", 1, true) then
+                    prompt = child
+                    break
+                end
+            end
+        end
+
+        local did = false
+        if prompt and prompt.Enabled and type(fireproximityprompt) == "function" then
+            local root = Players.LocalPlayer.Character
+                and Players.LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+            local part = prompt.Parent
+            if root and part and part:IsA("BasePart") then
+                pcall(function()
+                    root.CFrame = CFrame.new(part.Position + Vector3.new(0, 3, 0))
+                end)
+            end
+            did = pcall(function()
+                fireproximityprompt(prompt, 1)
+            end)
+        elseif chestId then
+            did = pcall(function()
+                Network.OpenChest:FireServer(chestId)
+            end)
+        end
+
+        if did then
+            openedSpiritChests[key] = true
+            if chestId then
+                openedChestIds[chestId] = true
+            end
+            bot.spiritChests += 1
+            opened += 1
+        end
+        return did
+    end
+
+    for _, obj in ipairs(descendants) do
+        local isChest = obj:GetAttribute("ChestId") ~= nil
+            or (obj.Name and tostring(obj.Name):lower():find("chest", 1, true) ~= nil)
+        if isChest then
+            tryOpen(obj)
+            for _, child in ipairs(obj:GetChildren()) do
+                tryOpen(child)
+            end
+        end
+    end
+
+    return opened
+end
+
 local function doDismantle()
     local champions = Fusion.peek(ClientDataService.Fusion.Champions) or {}
     local equipped = Fusion.peek(ClientDataService.Fusion.EquippedChampions) or {}
@@ -2150,6 +2236,14 @@ local function step()
         end
     end
 
+    if CFG.autoSpiritChest and now - bot.lastSpiritChest >= 3 then
+        bot.lastSpiritChest = now
+        local ok, err = pcall(openSpiritChest)
+        if not ok then
+            warn("[AutoFarm] spirit chest: " .. tostring(err))
+        end
+    end
+
     if CFG.autoDismantle and now - bot.lastDismantle >= 15 then
         bot.lastDismantle = now
         local ok, err = pcall(doDismantle)
@@ -2450,7 +2544,7 @@ InfoGroup:AddToggle("QueueOnTeleportToggle", {
 })
 
 InfoGroup:AddLabel("Anti AFK", true)
-InfoGroup:AddLabel("Active. The script keeps the session alive automatically.", true)
+InfoGroup:AddLabel("Active. Idles are handled by VirtualUser input.", true)
 
 --------------------------------------------------------------------------------
 -- CHESTS (inside Game Modes tab, right side)
@@ -2480,10 +2574,20 @@ ChestBox:AddToggle("KeyChestToggle", {
     end,
 })
 
+ChestBox:AddToggle("SpiritChestToggle", {
+    Text = "Auto Open Spirit User Chest",
+    Default = false,
+    Tooltip = "Curse City boss chest. Respawns every 5 minutes.",
+    Callback = function(value)
+        CFG.autoSpiritChest = value
+    end,
+})
+
 ChestBox:AddButton({
     Text = "Open now",
     Func = function()
         openChests()
+        openSpiritChest()
         updateStatus()
     end,
 })
@@ -2684,7 +2788,7 @@ SummonLeft:AddDropdown("BannerDropdown", {
 })
 
 SummonLeft:AddDropdown("PullCountDropdown", {
-    Values = { 1, 10 },
+    Values = { 1, 5, 10, 15, 20 },
     Default = 1,
     Multi = false,
     FormatDisplayValue = function(value) return tostring(value) .. "x" end,
@@ -3388,13 +3492,6 @@ MenuGroup:AddSlider("UICornerSlider", {
     end,
 })
 MenuGroup:AddDivider()
-
-MenuGroup:AddButton({
-    Text = "Test Anti AFK Jump",
-    Func = function()
-        doAfkJump(true)
-    end,
-})
 
 MenuGroup:AddLabel("Menu bind")
     :AddKeyPicker("MenuKeybind", { Default = "RightShift", NoUI = true, Text = "Menu keybind" })
