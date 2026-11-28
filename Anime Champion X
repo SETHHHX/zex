@@ -485,6 +485,7 @@ local sessionUptime
 local currentWorld
 local BOON_PRIORITY
 local openChests
+local openedChestIds = {}
 local raidActiveBase
 
 local function matchesFilter(pack, info)
@@ -1088,7 +1089,7 @@ local function doRaidIntermission()
     end
 
     if CFG.autoNextStage and data.chosen and os.clock() - bot.lastNext >= 1 then
-        local serverNow = workspace:GetServerTimeNow()
+        local serverNow = os.time()
         if (not data.gateAt or serverNow >= data.gateAt)
             and not (data.ready and data.ready[viewer]) then
             bot.lastNext = os.clock()
@@ -1097,6 +1098,18 @@ local function doRaidIntermission()
             end)
         end
     end
+end
+
+local gamemodeState = ReplicatedStorage:FindFirstChild("GamemodeState")
+if gamemodeState then
+    gamemodeState:GetAttributeChangedSignal("RaidIntermission"):Connect(function()
+        if CFG.autoRaidVote or CFG.autoNextStage then
+            task.spawn(function()
+                task.wait(0.4)
+                pcall(doRaidIntermission)
+            end)
+        end
+    end)
 end
 
 local function doRaidTick(base)
@@ -1178,7 +1191,7 @@ local function doShopTick()
             local offer = catalog and catalog.offers[index]
             if catalog and offer then
                 local openOk, isOpen = pcall(function()
-                    return MerchantCatalog.isOpen(catalog, workspace:GetServerTimeNow())
+                    return MerchantCatalog.isOpen(catalog, os.time())
                 end)
                 local unlockedOk, isUnlocked = pcall(function()
                     return MerchantCatalog.isOfferUnlocked(offer, cleared)
@@ -1595,14 +1608,19 @@ sendEvent = function(title, description, fields)
     sendWebhookEmbed(title, description, all, 10181046)
 end
 
-local openedChestIds = {}
-
 openChests = function()
     local items = Fusion.peek(ClientDataService.Fusion.Items) or {}
     local myId = tostring(Players.LocalPlayer.UserId)
     local attempted = 0
 
-    for _, obj in ipairs(workspace:GetDescendants()) do
+    local okDescendants, descendants = pcall(function()
+        return workspace:GetDescendants()
+    end)
+    if not okDescendants or type(descendants) ~= "table" then
+        return 0
+    end
+
+    for _, obj in ipairs(descendants) do
         if obj:IsA("Model") or obj:IsA("BasePart") then
             local chestId = obj:GetAttribute("ChestId")
             if chestId and not openedChestIds[chestId] then
@@ -2080,7 +2098,7 @@ local function step()
             or Fusion.peek(ClientMatchResultsService.IsOpen)
         local inRaid = Fusion.peek(UIGlobals.GamemodeId) == "raid"
 
-        if resultsOpen or raidActiveBase() then
+        if resultsOpen then
             bot.lastRaid = now
             local ok, err = pcall(doRaidTick)
             if not ok then
@@ -2091,6 +2109,12 @@ local function step()
             local ok, err = pcall(doRaidIntermission)
             if not ok then
                 warn("[AutoFarm] raid intermission: " .. tostring(err))
+            end
+        elseif raidActiveBase() then
+            bot.lastRaid = now
+            local ok, err = pcall(doRaidTick)
+            if not ok then
+                warn("[AutoFarm] raid: " .. tostring(err))
             end
         end
     end
