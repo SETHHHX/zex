@@ -1,0 +1,864 @@
+-- Throw Food for Animals - Auto Farm (Zex UI)
+-- Place: 120219252362013
+-- Verified remotes:
+--   Throw_Start -> Throw_Resolve(meter) -> Throw_Complete
+--   Training_Start -> wait -> Training_Stop
+--   Training_TapBonus(id), Shop_Buy(index), Shop_Equip(index)
+--   Stand_Upgrade(), Plot_PlaceAnimal(id, pos), Plot_SellAll(), Plot_EquipBest()
+
+local repo = "https://raw.githubusercontent.com/SETHHHX/Zex-Ui-Lib/main/"
+
+local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
+
+-- Icon fix: the original Lucide repo returns 404, so tabs render with no icon.
+-- The maintained fork is loaded before any tab is created.
+if not Library:GetIcon("user") then
+    pcall(function()
+        local source = game:HttpGet("https://raw.githubusercontent.com/notpoiu/lucide-roblox-direct/refs/heads/main/source.lua")
+        local icons = loadstring(source)()
+        if type(icons) == "table" and type(icons.GetAsset) == "function" then
+            Library:SetIconModule(icons)
+        end
+    end)
+end
+
+local ThemeManager = loadstring(game:HttpGet(repo .. "addons/ThemeManager.lua"))()
+local SaveManager = loadstring(game:HttpGet(repo .. "addons/SaveManager.lua"))()
+
+local Options = Library.Options
+local Toggles = Library.Toggles
+
+Library.ForceCheckbox = false
+Library.ShowToggleFrameInKeybinds = true
+
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local pl = Players.LocalPlayer
+
+local Remotes, Data, AreaUtil, BalanceCurve, GameConfig, FoodsConfig, StandsConfig, Thanksgiving
+local ThanksgivingConfig, IndexRewards, IndexRewardsConfig, FenceConfig, AFKRejoin
+
+--------------------------------------------------------------------------------
+-- CONFIG (driven by the UI)
+--------------------------------------------------------------------------------
+
+local CFG = {
+    master = false,
+    autoThrow = true,
+    meter = 1,
+    throwDelay = 1.65,
+    jitter = 0.2,
+    autoTrain = true,
+    trainSeconds = 12,
+    trainEvery = 3,
+    tapBonus = true,
+    autoPlace = true,
+    autoEquipBest = true,
+    equipBestCooldown = 2,
+    autoSell = false,
+    autoBuyFood = true,
+    autoUpgradeStand = true,
+    autoFence = true,
+    autoIndexRewards = true,
+    autoThanksgiving = true,
+    antiAFK = true,
+}
+
+local stats = { throws = 0, trains = 0, caught = 0, equips = 0, sold = 0, cooked = 0, claimed = 0, fences = 0 }
+local lastEquipBest = 0
+local lastIndexClaim = 0
+local eventWasActive = false
+local talkedThisEvent = false
+getgenv().ThrowFood_CFG = CFG
+getgenv().ThrowFood_stats = stats
+
+--------------------------------------------------------------------------------
+-- WINDOW / TABS
+--------------------------------------------------------------------------------
+
+local Window = Library:CreateWindow({
+    Title = "LUNAR",
+    Subtitle = "THROW FOOD FOR ANIMALS",
+    Footer = "LUNAR",
+    Icon = 99631978572502,
+    NotifySide = "Right",
+    ShowCustomCursor = false,
+    DisableSearch = true,
+    DisableNotificationBell = true,
+    Center = true,
+    AutoShow = true,
+    Closable = true,
+    Minimizable = true,
+    MobileToggleIcon = 99631978572502,
+    MobileToggleSize = 54,
+    ShowMobileButtons = true,
+})
+
+local Tabs = {
+    Farm = Window:AddTab("Auto Farm", "target"),
+    Throw = Window:AddTab("Throw", "zap"),
+    Training = Window:AddTab("Training", "dumbbell"),
+    Animals = Window:AddTab("Animals", "paw-print"),
+    Shop = Window:AddTab("Shop & Upgrades", "shopping-bag"),
+    Info = Window:AddTab("Info", "info"),
+    ["UI Settings"] = Window:AddTab("UI Settings", "settings"),
+}
+
+local function notify(title, text, time)
+    pcall(function()
+        Library:Notify({ Title = title, Description = text, Time = time or 2 })
+    end)
+end
+
+--------------------------------------------------------------------------------
+-- network helpers
+--------------------------------------------------------------------------------
+
+local function invoke(name, ...)
+    local ok, res = pcall(Remotes.Invoke, name, ...)
+    if not ok then return false, tostring(res) end
+    if type(res) ~= "table" then return false, "BadResponse" end
+    if res.Ok then return true, res end
+    return false, res.Reason or "Failed"
+end
+
+local function rootPart()
+    local ch = pl.Character
+    if not ch then return nil end
+    return ch:FindFirstChild("HumanoidRootPart") or ch
+end
+
+local function moveTo(pos)
+    local r = rootPart()
+    if r then r.CFrame = CFrame.new(pos) end
+    return r ~= nil
+end
+
+local function data()
+    local ok, d = pcall(function() return Data:GetData() end)
+    if ok and type(d) == "table" then return d end
+    return nil
+end
+
+local function waitThrowReady()
+    local ready = pl:GetAttribute("ThrowReadyAt")
+    if type(ready) == "number" then
+        local left = ready - workspace:GetServerTimeNow()
+        if left > 0 and left < 30 then task.wait(left + 0.08) end
+    end
+end
+
+-- The live event has priority over the farm. Detected through the game module,
+-- with attribute/GUI fallbacks in case the module is unavailable.
+local function eventActive()
+    if Thanksgiving then
+        local ok, active = pcall(function() return Thanksgiving.IsActive() end)
+        if ok then return active == true end
+    end
+    if pl:GetAttribute("Thanksgiving") == true then return true end
+    local pg = pl:FindFirstChild("PlayerGui")
+    local gui = pg and pg:FindFirstChild("ThanksgivingEvent")
+    return gui ~= nil and gui.Enabled == true
+end
+
+getgenv().ThrowFood_eventActive = eventActive
+
+local function eventRemaining()
+    if not Thanksgiving then return 0 end
+    local ok, state = pcall(function() return Thanksgiving.State() end)
+    if ok and type(state) == "table" and type(state.RunEnd) == "number" then
+        return math.max(0, math.floor(state.RunEnd - workspace:GetServerTimeNow()))
+    end
+    return 0
+end
+
+--------------------------------------------------------------------------------
+-- actions
+--------------------------------------------------------------------------------
+
+local function doThrow()
+    for _ = 1, 8 do
+        if Library.Unloaded or not CFG.master then return false, "Stopped" end
+        local launch = AreaUtil.GetLaunchPosition() + Vector3.new(0, 3, 0)
+        moveTo(launch)
+        waitThrowReady()
+
+        local ok, why = invoke("Throw_Start")
+        if ok then
+            -- During the event, arm a cooked sandwich so this throw feeds the event.
+            if CFG.autoThanksgiving and eventActive() then
+                local ev = data()
+                local sandwiches = ev and ev.Thanksgiving and ev.Thanksgiving.Sandwitches or {}
+                for _, key in ipairs({ "Mega", "Big", "Regular" }) do
+                    if (sandwiches[key] or 0) > 0 then
+                        pcall(function() invoke("Throw_UseSandwich", key) end)
+                        break
+                    end
+                end
+            end
+            task.wait(0.1)
+            local ok2, result = invoke("Throw_Resolve", CFG.meter)
+            if ok2 then
+                task.wait(0.1)
+                invoke("Throw_Complete")
+                stats.throws += 1
+                return true, result
+            end
+            invoke("Throw_Cancel")
+        end
+        task.wait(why == "Busy" and 1 or 0.4)
+    end
+    return false, "NoThrow"
+end
+
+local function trainSpot()
+    local area = workspace:FindFirstChild("LocalPlotProps")
+    area = area and area:FindFirstChild("TrainingArea")
+    local spot = area and area:FindFirstChild("TrainingSpot")
+    if spot then return spot.Position end
+    local plot = workspace.Plots:FindFirstChild(tostring(pl:GetAttribute("PlotIndex")))
+    if plot then return plot.Position + GameConfig.Plot.TrainingSpotOffset end
+    return nil
+end
+
+local function doTrain()
+    local pos = trainSpot()
+    if not pos then return false end
+    for _ = 1, 6 do
+        if Library.Unloaded or not CFG.master then return false end
+        moveTo(pos + Vector3.new(0, 0.6, 0))
+        task.wait(0.2)
+        local ok, why = invoke("Training_Start")
+        if ok then
+            task.wait(CFG.trainSeconds)
+            invoke("Training_Stop")
+            stats.trains += 1
+            return true
+        end
+        task.wait(why == "TooFar" and 0.4 or 1)
+    end
+    return false
+end
+
+pcall(function()
+    Remotes.Event("Training_Bonus").OnClientEvent:Connect(function(payload)
+        if not CFG.tapBonus or not CFG.master then return end
+        local id = type(payload) == "table" and (payload.Id or payload.id) or payload
+        if id then task.spawn(function() invoke("Training_TapBonus", id) end) end
+    end)
+end)
+
+-- force bypasses the cooldown; used by the sell flow.
+local function equipBest(force)
+    if not force and os.clock() - lastEquipBest < CFG.equipBestCooldown then return false end
+    lastEquipBest = os.clock()
+    local ok, res = invoke("Plot_EquipBest")
+    if ok and ((res.Placed or 0) > 0 or (res.Removed or 0) > 0) then
+        stats.equips += 1
+        notify("Equip Best", tostring(res.Count or 0) .. " best animals placed", 2)
+    end
+    return ok, res
+end
+
+-- Sell only what is left AFTER Equip Best has picked the best animals.
+local function sellBackpack()
+    if os.clock() - lastEquipBest > 0.2 then equipBest(true) end
+    local ok = invoke("Plot_SellAll")
+    if ok then stats.sold += 1 end
+    return ok
+end
+
+local function placeAnimals()
+    local d = data()
+    local plot = workspace.Plots:FindFirstChild(tostring(pl:GetAttribute("PlotIndex")))
+    if not d or not plot then return end
+    local origin = plot.Position
+    local taken = {}
+    local pending = {}
+    for id, a in pairs(d.Animals or {}) do
+        if a.Placed then
+            table.insert(taken, Vector2.new(a.X or 0, a.Z or 0))
+        else
+            table.insert(pending, id)
+        end
+    end
+    if #pending == 0 then return end
+
+    local function freeSlot()
+        for col = -2, 2 do
+            for row = 0, 2 do
+                local off = Vector2.new(col * 6, 4 + row * 6)
+                local free = true
+                for _, p in ipairs(taken) do
+                    if (p - off).Magnitude < 3 then free = false break end
+                end
+                if free then
+                    table.insert(taken, off)
+                    return origin + Vector3.new(off.X, 2.5, off.Y)
+                end
+            end
+        end
+        return nil
+    end
+
+    for _, id in ipairs(pending) do
+        local pos = freeSlot()
+        if not pos then
+            if CFG.autoEquipBest then equipBest() end
+            break
+        end
+        if invoke("Plot_PlaceAnimal", id, pos) then stats.caught += 1 end
+    end
+end
+
+local function buyBestFood()
+    local d = data()
+    if not d then return end
+    local best = d.EquippedFood or 1
+    for i = #FoodsConfig.All, 1, -1 do
+        local item = FoodsConfig.All[i]
+        if Data:GetPath("OwnedFoods." .. i) then
+            if i > best then invoke("Shop_Equip", i) end
+            break
+        end
+        local price = BalanceCurve.GetItemPrice(pl, item) or math.huge
+        if (d.Money or 0) >= price + 1000 then
+            if invoke("Shop_Buy", i) then
+                invoke("Shop_Equip", i)
+                notify("Food purchased", tostring(item.Name), 2)
+            end
+            break
+        end
+    end
+end
+
+local function upgradeStand()
+    local d = data()
+    if not d then return end
+    local item = StandsConfig.Get((d.Stand or 0) + 1)
+    if not item then return end
+    local price = BalanceCurve.GetItemPrice(pl, item) or math.huge
+    if (d.Money or 0) >= price + 5000 then
+        if invoke("Stand_Upgrade") then
+            notify("Stand upgraded", tostring(item.Name), 2)
+        end
+    end
+end
+
+local function upgradeFence()
+    local d = data()
+    if not d or not FenceConfig then return end
+    local level = (d.FenceLevel or 0) + 1
+    local item = FenceConfig.Upgrades[level]
+    if not item then return end
+    if (d.Money or 0) >= (item.Price or math.huge) + 5000 then
+        if invoke("Plot_UpgradeFence") then
+            stats.fences += 1
+            notify("Fence upgraded", tostring(item.Slots) .. " slots", 2)
+        end
+    end
+end
+
+local function claimIndexRewards()
+    if not IndexRewards or not IndexRewardsConfig then return end
+    if os.clock() - lastIndexClaim < 5 then return end
+    lastIndexClaim = os.clock()
+    local ok, list = pcall(function()
+        return IndexRewards.Claimable(Data:GetPlayerData())
+    end)
+    if not ok or type(list) ~= "table" then return end
+    for _, key in ipairs(list) do
+        if invoke("IndexRewards_Claim", key) then
+            stats.claimed += 1
+            local collection = IndexRewardsConfig.CollectionByKey[key]
+            local trail = collection and collection.Trail
+            if trail then invoke("IndexRewards_Equip", trail) end
+            notify("Index reward claimed", tostring(key), 2)
+        end
+    end
+end
+
+local function antiAFKTick()
+    if not AFKRejoin then return end
+    pcall(function()
+        debug.setupvalue(AFKRejoin.IdleSeconds, 1, os.clock())
+    end)
+end
+
+local function doThanksgiving()
+    if not Thanksgiving or not ThanksgivingConfig then return false end
+    local d = data()
+    if not d then return false end
+    local ev = d.Thanksgiving or {}
+
+    if not talkedThisEvent then
+        if invoke("Thanksgiving_Action", "Talked") then talkedThisEvent = true end
+    end
+
+    local pending = 0
+    pcall(function() pending = Thanksgiving.RewardsPending(ev) or 0 end)
+    if pending >= 1 then
+        if invoke("Thanksgiving_Action", "Claim") then
+            notify("Thanksgiving", "Reward claimed", 2)
+        end
+    end
+
+    local total = 0
+    pcall(function() total = Thanksgiving.TotalIngredients(ev) or 0 end)
+    local orders = ThanksgivingConfig.Orders or {}
+    for i = #orders, 1, -1 do
+        local order = orders[i]
+        if total >= (order.Ingredients or math.huge) then
+            if invoke("Thanksgiving_Action", "Cook", order.Key) then
+                stats.cooked += 1
+                notify("Thanksgiving", tostring(order.Key) .. " cooked", 2)
+            end
+            return true
+        end
+    end
+    return false
+end
+
+--------------------------------------------------------------------------------
+-- UI: AUTO FARM
+--------------------------------------------------------------------------------
+
+local FarmLeft = Tabs.Farm:AddGroupbox({ Side = "Left",
+    Name = "Control",
+    Description = "master switch",
+    IconName = "circle-play",
+})
+
+FarmLeft:AddToggle("MasterToggle", {
+    Text = "Master Auto Farm",
+    Default = false,
+    Tooltip = "Starts and stops the whole loop.",
+    Callback = function(value)
+        CFG.master = value
+        notify("Auto Farm", value and "ENABLED" or "DISABLED", 2)
+    end,
+})
+
+FarmLeft:AddToggle("AutoThanksgivingToggle", {
+    Text = "Auto Thanksgiving",
+    Default = true,
+    Tooltip = "Talks, cooks the biggest affordable order, and claims rewards.",
+    Callback = function(value) CFG.autoThanksgiving = value end,
+})
+
+FarmLeft:AddToggle("AntiAFKToggle", {
+    Text = "Anti AFK",
+    Default = true,
+    Tooltip = "Keeps the AFK timer reset while the farm is running.",
+    Callback = function(value) CFG.antiAFK = value end,
+})
+
+FarmLeft:AddButton({
+    Text = "Throw once (PERFECT)",
+    Func = function()
+        task.spawn(function()
+            moveTo(AreaUtil.GetLaunchPosition() + Vector3.new(0, 3, 0))
+            waitThrowReady()
+            if invoke("Throw_Start") then
+                task.wait(0.1)
+                if invoke("Throw_Resolve", 1) then
+                    task.wait(0.1)
+                    invoke("Throw_Complete")
+                    stats.throws += 1
+                    notify("Throw", "PERFECT - animal caught", 2)
+                else
+                    invoke("Throw_Cancel")
+                end
+            end
+        end)
+    end,
+})
+
+local FarmRight = Tabs.Farm:AddGroupbox({ Side = "Right",
+    Name = "Status",
+    Description = "live data",
+    IconName = "activity",
+})
+
+local StatusLabel = FarmRight:AddLabel("Loading data...")
+FarmRight:AddDivider()
+FarmRight:AddLabel("Throws: 0 | Trainings: 0 | Placed: 0 | Equips: 0 | Sold: 0")
+local ExtraLabel = FarmRight:AddLabel("Cooked: 0 | Claims: 0 | Fences: 0")
+local EventLabel = FarmRight:AddLabel("Event: inactive")
+
+local function statValue(name)
+    local ls = pl:FindFirstChild("leaderstats")
+    local obj = ls and ls:FindFirstChild(name)
+    return obj and tostring(obj.Value) or "?"
+end
+
+local function updateStatus()
+    local d = data()
+    if not d then return end
+    local placed = 0
+    for _, a in pairs(d.Animals or {}) do if a.Placed then placed += 1 end end
+    local food = FoodsConfig.All[d.EquippedFood or 1]
+    -- UI writes are wrapped: farm threads lack the capability to touch UI instances.
+    pcall(function()
+        StatusLabel:SetText(
+            string.format(
+                "Level %s | Money %s | +%s/s\nThrow Power %s | Food: %s\nThrows %d | Train %d | Placed %d | Equips %d | Sold %d",
+                tostring(d.Level), tostring(d.Money), statValue("Money/s"),
+                statValue("Throw Power"), tostring(food and food.Name or "?"),
+                stats.throws, stats.trains, placed, stats.equips, stats.sold
+            )
+        )
+    end)
+    pcall(function()
+        ExtraLabel:SetText(
+            string.format("Cooked: %d | Claims: %d | Fences: %d", stats.cooked, stats.claimed, stats.fences)
+        )
+    end)
+    local active = eventActive()
+    pcall(function()
+        if active then
+            EventLabel:SetText("Event ACTIVE - event farm running (" .. tostring(eventRemaining()) .. "s)")
+        else
+            EventLabel:SetText("Event: inactive")
+        end
+    end)
+    if active ~= eventWasActive then
+        eventWasActive = active
+        if active then
+            notify("Event", "Event active. Event farm running.", 3)
+        else
+            talkedThisEvent = false
+            notify("Event", "Event finished.", 3)
+        end
+    end
+end
+
+--------------------------------------------------------------------------------
+-- UI: THROW
+--------------------------------------------------------------------------------
+
+local ThrowBox = Tabs.Throw:AddGroupbox({ Side = "Left",
+    Name = "Throw settings",
+    Description = "meter + timing",
+    IconName = "zap",
+})
+
+ThrowBox:AddToggle("AutoThrowToggle", {
+    Text = "Auto Throw",
+    Default = true,
+    Tooltip = "Throws food continuously at the selected meter value.",
+    Callback = function(value) CFG.autoThrow = value end,
+})
+
+ThrowBox:AddSlider("MeterSlider", {
+    Text = "Meter value (1 = PERFECT)",
+    Default = 1,
+    Min = 0.45,
+    Max = 1,
+    Rounding = 2,
+    Tooltip = "0.92+ = PERFECT, 0.72+ = GREAT, 0.45+ = GOOD.",
+    Callback = function(value) CFG.meter = value end,
+})
+
+ThrowBox:AddSlider("ThrowDelaySlider", {
+    Text = "Delay between throws (s)",
+    Default = 1.65,
+    Min = 1.5,
+    Max = 5,
+    Rounding = 2,
+    Tooltip = "Server cooldown is 1.5s. Do not go below it.",
+    Callback = function(value) CFG.throwDelay = value end,
+})
+
+ThrowBox:AddSlider("JitterSlider", {
+    Text = "Jitter (s)",
+    Default = 0.2,
+    Min = 0,
+    Max = 1,
+    Rounding = 2,
+    Callback = function(value) CFG.jitter = value end,
+})
+
+--------------------------------------------------------------------------------
+-- UI: TRAINING
+--------------------------------------------------------------------------------
+
+local TrainBox = Tabs.Training:AddGroupbox({ Side = "Left",
+    Name = "Training",
+    Description = "pull-up stand",
+    IconName = "dumbbell",
+})
+
+TrainBox:AddToggle("AutoTrainToggle", {
+    Text = "Auto Train",
+    Default = true,
+    Tooltip = "Trains every N throws to raise Throw Power.",
+    Callback = function(value) CFG.autoTrain = value end,
+})
+
+TrainBox:AddSlider("TrainSecondsSlider", {
+    Text = "Seconds per session",
+    Default = 12,
+    Min = 4,
+    Max = 120,
+    Rounding = 0,
+    Callback = function(value) CFG.trainSeconds = math.floor(value) end,
+})
+
+TrainBox:AddSlider("TrainEverySlider", {
+    Text = "Train every N throws",
+    Default = 3,
+    Min = 1,
+    Max = 25,
+    Rounding = 0,
+    Callback = function(value) CFG.trainEvery = math.max(1, math.floor(value)) end,
+})
+
+TrainBox:AddToggle("TapBonusToggle", {
+    Text = "Auto Tap Bonus",
+    Default = true,
+    Tooltip = "Claims the rep bonus as soon as it appears.",
+    Callback = function(value) CFG.tapBonus = value end,
+})
+
+TrainBox:AddButton({
+    Text = "Train now",
+    Func = function()
+        task.spawn(function()
+            if doTrain() then notify("Training", "Session complete", 2) end
+        end)
+    end,
+})
+
+--------------------------------------------------------------------------------
+-- UI: ANIMALS
+--------------------------------------------------------------------------------
+
+local AnimalBox = Tabs.Animals:AddGroupbox({ Side = "Left",
+    Name = "Animals",
+    Description = "plot + backpack",
+    IconName = "paw-print",
+})
+
+AnimalBox:AddToggle("AutoPlaceToggle", {
+    Text = "Auto Place Animals",
+    Default = true,
+    Tooltip = "Places backpack animals into free plot slots.",
+    Callback = function(value) CFG.autoPlace = value end,
+})
+
+AnimalBox:AddToggle("AutoEquipBestToggle", {
+    Text = "Auto Equip Best",
+    Default = true,
+    Tooltip = "Lets the server pick the best animals for the plot.",
+    Callback = function(value) CFG.autoEquipBest = value end,
+})
+
+AnimalBox:AddSlider("EquipBestCooldownSlider", {
+    Text = "Equip Best cooldown (s)",
+    Default = 2,
+    Min = 0,
+    Max = 15,
+    Rounding = 0,
+    Callback = function(value) CFG.equipBestCooldown = value end,
+})
+
+AnimalBox:AddToggle("AutoSellToggle", {
+    Text = "Auto Sell Backpack",
+    Default = false,
+    Tooltip = "Sells only after Equip Best has picked the best animals.",
+    Callback = function(value) CFG.autoSell = value end,
+})
+
+AnimalBox:AddButton({
+    Text = "Place all now",
+    Func = function()
+        task.spawn(function() placeAnimals(); updateStatus() end)
+    end,
+})
+
+AnimalBox:AddButton({
+    Text = "Equip best now",
+    Func = function()
+        task.spawn(function() equipBest(true); updateStatus() end)
+    end,
+})
+
+AnimalBox:AddButton({
+    Text = "Sell backpack now",
+    Func = function()
+        task.spawn(function()
+            local ok = sellBackpack()
+            notify("Sell", ok and "Backpack sold after Equip Best" or "Nothing to sell", 2)
+        end)
+    end,
+})
+
+--------------------------------------------------------------------------------
+-- UI: SHOP
+--------------------------------------------------------------------------------
+
+local ShopBox = Tabs.Shop:AddGroupbox({ Side = "Left",
+    Name = "Shop & Upgrades",
+    Description = "auto buy",
+    IconName = "shopping-bag",
+})
+
+ShopBox:AddToggle("AutoBuyFoodToggle", {
+    Text = "Auto Buy Best Food",
+    Default = true,
+    Tooltip = "Buys and equips the highest affordable food.",
+    Callback = function(value) CFG.autoBuyFood = value end,
+})
+
+ShopBox:AddToggle("AutoUpgradeStandToggle", {
+    Text = "Auto Upgrade Stand",
+    Default = true,
+    Tooltip = "Upgrades the stand when affordable.",
+    Callback = function(value) CFG.autoUpgradeStand = value end,
+})
+
+ShopBox:AddToggle("AutoFenceToggle", {
+    Text = "Auto Fence Upgrade",
+    Default = true,
+    Tooltip = "Upgrades the fence for more animal slots when affordable.",
+    Callback = function(value) CFG.autoFence = value end,
+})
+
+ShopBox:AddToggle("AutoIndexToggle", {
+    Text = "Auto Index Rewards",
+    Default = true,
+    Tooltip = "Claims and equips index rewards as soon as they are available.",
+    Callback = function(value) CFG.autoIndexRewards = value end,
+})
+
+ShopBox:AddButton({
+    Text = "Buy best food now",
+    Func = function()
+        task.spawn(function() buyBestFood(); updateStatus() end)
+    end,
+})
+
+ShopBox:AddButton({
+    Text = "Upgrade stand now",
+    Func = function()
+        task.spawn(function() upgradeStand(); updateStatus() end)
+    end,
+})
+
+--------------------------------------------------------------------------------
+-- UI: INFO
+--------------------------------------------------------------------------------
+
+local InfoBox = Tabs.Info:AddGroupbox({ Side = "Left",
+    Name = "Features & Priorities",
+    Description = "quick reference",
+    IconName = "book-open",
+})
+
+InfoBox:AddLabel("FEATURES")
+InfoBox:AddLabel("- Master Auto Farm")
+InfoBox:AddLabel("- Auto Throw / Perfect Meter")
+InfoBox:AddLabel("- Auto Train / Tap Bonus")
+InfoBox:AddLabel("- Auto Place Animals")
+InfoBox:AddLabel("- Auto Equip Best")
+InfoBox:AddLabel("- Auto Sell Backpack")
+InfoBox:AddLabel("- Auto Buy Best Food")
+InfoBox:AddLabel("- Auto Upgrade Stand")
+InfoBox:AddLabel("- Auto Fence Upgrade")
+InfoBox:AddLabel("- Auto Index Rewards")
+InfoBox:AddLabel("- Auto Thanksgiving")
+InfoBox:AddLabel("- Anti AFK")
+InfoBox:AddLabel("- Event Throw / Cook / Claim")
+InfoBox:AddDivider()
+InfoBox:AddLabel("PRIORITIES")
+InfoBox:AddLabel("1. Live event / Auto Thanksgiving")
+InfoBox:AddLabel("2. Equip Best -> Sell Backpack")
+InfoBox:AddLabel("3. Index Rewards / Fence / Stand")
+InfoBox:AddLabel("4. Training")
+InfoBox:AddLabel("5. Throw")
+InfoBox:AddLabel("6. Animals / Shop")
+
+--------------------------------------------------------------------------------
+-- UI SETTINGS
+--------------------------------------------------------------------------------
+
+local MenuGroup = Tabs["UI Settings"]:AddLeftGroupbox("Menu")
+
+MenuGroup:AddLabel("Menu bind")
+    :AddKeyPicker("MenuKeybind", { Default = "RightShift", NoUI = true, Text = "Menu keybind" })
+
+MenuGroup:AddButton("Unload", function()
+    CFG.master = false
+    Library:Unload()
+end)
+
+Library.ToggleKeybind = Options.MenuKeybind
+
+ThemeManager:SetLibrary(Library)
+SaveManager:SetLibrary(Library)
+
+SaveManager:IgnoreThemeSettings()
+SaveManager:SetIgnoreIndexes({ "MenuKeybind" })
+
+ThemeManager:SetFolder("MyScriptHub")
+SaveManager:SetFolder("MyScriptHub/ThrowFoodForAnimals")
+SaveManager:SetSubFolder("autofarm")
+
+SaveManager:BuildConfigSection(Tabs["UI Settings"])
+ThemeManager:ApplyToTab(Tabs["UI Settings"])
+SaveManager:LoadAutoloadConfig()
+
+-- Requires run AFTER the UI is created: requiring game modules first changes
+-- the thread capability and breaks Instance.Parent inside AddGroupbox.
+Remotes = require(RS.Shared.Remotes)
+Data = require(pl.PlayerScripts.Client.Controllers.DataController)
+AreaUtil = require(RS.Shared.AreaUtil)
+BalanceCurve = require(RS.Shared.BalanceCurve)
+GameConfig = require(RS.Config.GameConfig)
+FoodsConfig = require(RS.Config.FoodsConfig)
+StandsConfig = require(RS.Config.StandsConfig)
+Thanksgiving = require(RS.Shared.Thanksgiving)
+ThanksgivingConfig = require(RS.Config.ThanksgivingConfig)
+IndexRewards = require(RS.Shared.IndexRewards)
+IndexRewardsConfig = require(RS.Config.IndexRewardsConfig)
+FenceConfig = require(RS.Config.FenceConfig)
+AFKRejoin = require(pl.PlayerScripts.Client.Controllers.AFKRejoin)
+
+--------------------------------------------------------------------------------
+-- MAIN LOOP
+--------------------------------------------------------------------------------
+
+pcall(function() Data:WaitForReady() end)
+
+task.spawn(function()
+    while not Library.Unloaded do
+        if CFG.master then
+            local ok, err = pcall(function()
+                -- Event actions run first; the farm keeps throwing during the event.
+                if CFG.autoThanksgiving and eventActive() then doThanksgiving() end
+                if CFG.antiAFK then antiAFKTick() end
+                -- Equip Best runs first. Selling is only allowed after it.
+                if CFG.autoEquipBest then equipBest() end
+                if CFG.autoSell then sellBackpack() end
+                if CFG.autoIndexRewards then claimIndexRewards() end
+                if CFG.autoFence then upgradeFence() end
+                if CFG.autoTrain and stats.throws % CFG.trainEvery == 0 then
+                    doTrain()
+                end
+                if CFG.autoBuyFood then buyBestFood() end
+                if CFG.autoUpgradeStand then upgradeStand() end
+                if CFG.autoPlace then placeAnimals() end
+                if CFG.autoThrow then doThrow() end
+                updateStatus()
+            end)
+            if not ok then warn("[ThrowFood] " .. tostring(err)) end
+            task.wait(CFG.throwDelay + math.random() * CFG.jitter)
+        else
+            task.wait(0.4)
+        end
+    end
+end)
+
+updateStatus()
+notify("Throw Food for Animals", "Auto Farm ready. Enable Master Auto Farm.", 4)
