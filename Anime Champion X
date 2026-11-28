@@ -255,6 +255,7 @@ local CFG = {
     respectFocus = true,
     lockTarget = true,
     waitHpRecover = false,
+    queueOnTeleport = true,
     hpSafeTeleport = true,
     hpPausePct = 20,
     hpRecoverPct = 90,
@@ -377,20 +378,87 @@ local chooseBoon
 local sessionStart = os.time()
 local iconCache = {}
 
--- Anti AFK: cancels the game's idle state without any UI control.
+-- Anti AFK: input pulses every 30s + a real jump every 10 minutes.
+local ANTI_AFK_JUMP_SECONDS = 600
+local lastAfkJump = os.time()
+local antiAfkJumps = 0
+local antiAfkFirstJump = false
+
+local function doAfkJump(manual)
+    local character = Players.LocalPlayer.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if humanoid then
+        pcall(function()
+            humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+        end)
+    end
+    pcall(function()
+        if type(keyclick) == "function" then
+            keyclick(Enum.KeyCode.Space.Value)
+        end
+    end)
+    antiAfkJumps += 1
+    lastAfkJump = os.time()
+
+    if not antiAfkFirstJump then
+        antiAfkFirstJump = true
+    end
+    Library:Notify({
+        Title = "Anti AFK",
+        Description = (manual and "Test jump" or "Jump") .. " performed (" .. antiAfkJumps .. ")",
+        Time = 3,
+    })
+end
+
+local function antiAfkPulse()
+    pcall(function()
+        if type(keyclick) == "function" then
+            keyclick(Enum.KeyCode.V.Value)
+        end
+    end)
+    pcall(function()
+        if type(mousemoverel) == "function" then
+            mousemoverel(1, 0)
+        end
+    end)
+    pcall(function()
+        Network.AfkExit:FireServer()
+    end)
+
+    if os.time() - lastAfkJump >= ANTI_AFK_JUMP_SECONDS then
+        doAfkJump(false)
+    end
+end
+
 task.spawn(function()
     while true do
-        task.wait(60)
-        pcall(function()
-            Network.AfkExit:FireServer()
-        end)
+        task.wait(30)
+        antiAfkPulse()
     end
 end)
 
 Players.LocalPlayer.Idled:Connect(function()
-    pcall(function()
-        Network.AfkExit:FireServer()
+    antiAfkPulse()
+end)
+
+-- Queue On Teleport: re-executes the hub after the game moves you.
+local QUEUE_SCRIPT = 'loadstring(game:HttpGet("https://api.jnkie.com/api/v1/luascripts/public/adff9b33e46197721a37f4d1ad509d418db5cfb1f4899c166f10781be92b5389/download"))()'
+
+local function queueScript()
+    if not CFG.queueOnTeleport or type(queue_on_teleport) ~= "function" then
+        return false
+    end
+    local ok = pcall(function()
+        queue_on_teleport(QUEUE_SCRIPT)
     end)
+    return ok
+end
+
+queueScript()
+Players.LocalPlayer.OnTeleport:Connect(function(state)
+    if state == Enum.TeleportState.Started then
+        queueScript()
+    end
 end)
 
 local function localPlayerEntity()
@@ -1868,7 +1936,7 @@ local function step()
         }
     end
 
-    if CFG.map ~= "all" and not raidActiveBase() and not activeObjective
+    if CFG.autoAttack and CFG.map ~= "all" and not raidActiveBase() and not activeObjective
         and now - bot.lastWorldCheck >= 3 then
         bot.lastWorldCheck = now
         if currentWorld() ~= CFG.map then
@@ -2148,11 +2216,6 @@ FarmLeft:AddDropdown("MapDropdown", {
     Callback = function(value)
         CFG.map = value
         bot.targetPack = nil
-        if value ~= "all" then
-            task.spawn(function()
-                travelToMap(value)
-            end)
-        end
         local ids = buildEnemyIds(value)
         task.defer(function()
             Options.EnemyDropdown:SetValues(ids)
@@ -2335,6 +2398,24 @@ InfoGroup:AddDivider()
 InfoGroup:AddLabel("Priority", true)
 InfoGroup:AddLabel("Auto Quest > Game Modes > Shop > Inventory > World Boss > Auto Farm", true)
 InfoGroup:AddDivider()
+
+InfoGroup:AddToggle("QueueOnTeleportToggle", {
+    Text = "Queue On Teleport",
+    Default = true,
+    Tooltip = "Re-executes the script automatically after changing games.",
+    Callback = function(value)
+        CFG.queueOnTeleport = value
+        if value then
+            queueScript()
+        else
+            pcall(function()
+                if type(clearqueueonteleport) == "function" then
+                    clearqueueonteleport()
+                end
+            end)
+        end
+    end,
+})
 
 InfoGroup:AddLabel("Anti AFK", true)
 InfoGroup:AddLabel("Active. The script keeps the session alive automatically.", true)
@@ -3275,6 +3356,14 @@ MenuGroup:AddSlider("UICornerSlider", {
     end,
 })
 MenuGroup:AddDivider()
+
+MenuGroup:AddButton({
+    Text = "Test Anti AFK Jump",
+    Func = function()
+        doAfkJump(true)
+    end,
+})
+
 MenuGroup:AddLabel("Menu bind")
     :AddKeyPicker("MenuKeybind", { Default = "RightShift", NoUI = true, Text = "Menu keybind" })
 MenuGroup:AddButton("Unload", function()
