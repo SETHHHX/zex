@@ -59,6 +59,8 @@ local Tabs = {
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local CollectionService = game:GetService("CollectionService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
 local RunService = game:GetService("RunService")
 local LocalPlayer = Players.LocalPlayer
 
@@ -272,7 +274,6 @@ local CFG = {
     autoCastle = false,
     autoFuse = false,
     fuseTargetUid = "",
-    fuseCount = 3,
     fuseRarities = { Common = true, Uncommon = true },
     autoSell = false,
     sellRarities = { Common = true, Uncommon = true },
@@ -309,6 +310,7 @@ local bot = {
     collectStartedAt = 0,
     trialReturn = nil,
     trialReturnAt = 0,
+    trialWasIn = false,
     riftOfferPending = false,
     riftOfferAt = 0,
     summons = 0,
@@ -340,6 +342,8 @@ local bot = {
     lastFighterRefresh = 0,
     lastStream = 0,
     lastSpawnHop = 0,
+    lastAltarTravel = 0,
+    lastConfirmClick = 0,
     lastPlayerStats = 0,
     lastExtra = 0,
     lastWebhook = 0,
@@ -626,6 +630,29 @@ local function teleportToEnemy(model)
     pcall(function()
         root.CFrame = CFrame.new(destination, Vector3.new(part.Position.X, destination.Y, part.Position.Z))
     end)
+end
+
+local function findPassiveAltar()
+    for _, part in ipairs(CollectionService:GetTagged("PassiveAltarReroll")) do
+        if part:IsA("BasePart") then
+            return part
+        end
+    end
+    local best
+    for _, object in ipairs(workspace:GetDescendants()) do
+        local name = string.lower(object.Name)
+        if name:find("altarrgb") or name:find("pedestal_passivas")
+            or name:find("passivealtar") then
+            if object:IsA("BasePart") then
+                return object
+            end
+            local part = object:FindFirstChildWhichIsA("BasePart", true)
+            if part then
+                best = best or part
+            end
+        end
+    end
+    return best
 end
 
 local function applyPlayerStats()
@@ -1037,6 +1064,28 @@ local function moveTo(position)
     end)
 end
 
+local function raidPortal(world)
+    local portals = workspace:FindFirstChild("RaidPortals")
+    local exit = portals and portals:FindFirstChild("RaidExit" .. tostring(world))
+    local exitPart = exit and exit:FindFirstChild("Entry")
+    local target = exitPart and exitPart.Position
+
+    local best, bestDistance = nil, math.huge
+    for _, object in ipairs(workspace:GetDescendants()) do
+        if object:IsA("BasePart") then
+            local name = string.lower(object.Name)
+            if name:find("portal", 1, true) and name:find("raid", 1, true) then
+                local distance = target
+                    and (object.Position - target).Magnitude or 0
+                if distance < bestDistance then
+                    best, bestDistance = object, distance
+                end
+            end
+        end
+    end
+    return best
+end
+
 local function riftPortal(world)
     local cfg = RiftConfig.ForWorld and RiftConfig.ForWorld(world)
     if type(cfg) ~= "table" then
@@ -1067,6 +1116,75 @@ end
 
 local function markModeJoin()
     bot.lastModeJoin = os.clock()
+end
+
+local function countdownText(seconds)
+    if not seconds then
+        return "--:--"
+    end
+    local left = math.max(0, math.ceil(seconds))
+    return string.format("%02d:%02d", math.floor(left / 60), left % 60)
+end
+
+local function confirmationOpen()
+    local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+    if not playerGui then
+        return false
+    end
+    for _, name in ipairs({ "RaidEntryConfirmation", "RiftEntryConfirmation" }) do
+        local gui = playerGui:FindFirstChild(name)
+        if gui and gui.Enabled then
+            return true
+        end
+    end
+    return false
+end
+
+local function autoConfirmModes()
+    if os.clock() - bot.lastConfirmClick < 1 then
+        return
+    end
+
+    local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
+    if not playerGui then
+        return
+    end
+    for _, name in ipairs({ "RaidEntryConfirmation", "RiftEntryConfirmation" }) do
+        local gui = playerGui:FindFirstChild(name)
+        if gui and gui.Enabled then
+            for _, button in ipairs(gui:GetDescendants()) do
+                if button:IsA("TextButton") and button.Text == "Yes" then
+                    local pos = button.AbsolutePosition + button.AbsoluteSize * 0.5
+                    pcall(function()
+                        VirtualInputManager:SendMouseButtonEvent(
+                            pos.X, pos.Y, 0, true, game, 0)
+                        VirtualInputManager:SendMouseButtonEvent(
+                            pos.X, pos.Y, 0, false, game, 0)
+                    end)
+                    bot.lastConfirmClick = os.clock()
+                    return
+                end
+            end
+        end
+    end
+end
+
+local function modeTimersText()
+    local now = serverTime()
+    local raid = ReplicatedStorage:FindFirstChild("RaidState")
+    local rift = ReplicatedStorage:FindFirstChild("RiftState")
+    local trial = ReplicatedStorage:FindFirstChild("TrialState")
+    local castle = ReplicatedStorage:FindFirstChild("CastleEntranceState")
+
+    local raidAt = raid and tonumber(raid:GetAttribute("NextAt"))
+    local riftAt = rift and tonumber(rift:GetAttribute("NextAt"))
+    local trialAt = trial and tonumber(trial:GetAttribute("NextAt"))
+    local castleAt = castle and tonumber(castle:GetAttribute("StartsAt"))
+
+    return "Raid " .. countdownText(raidAt and raidAt - now or nil)
+        .. " | Rift " .. countdownText(riftAt and riftAt - now or nil)
+        .. " | Trial " .. countdownText(trialAt and trialAt - now or nil)
+        .. " | Castle " .. countdownText(castleAt and castleAt > 0 and castleAt - now or nil)
 end
 
 local function modeTick()
@@ -1109,7 +1227,16 @@ local function modeTick()
             local id = state:GetAttribute("RaidId")
             local world = state:GetAttribute("World")
             if id and world and now < (tonumber(state:GetAttribute("PortalClosesAt")) or 0) then
-                if fireRemote(RaidAction, "MenuJoin", world, id) then
+                if currentWorld() ~= world then
+                    travelToMap(world)
+                    markModeJoin()
+                    return
+                end
+                local portal = raidPortal(world)
+                if portal then
+                    moveTo(portal.Position + Vector3.new(0, 2, 0))
+                end
+                if fireRemote(RaidAction, "Join", world, id) then
                     bot.raids += 1
                     markModeJoin()
                     return
@@ -1130,6 +1257,8 @@ local function modeTick()
                     moveTo(portal.Position)
                     bot.riftOfferPending = true
                     bot.riftOfferAt = os.clock()
+                    -- The server sends RiftAction("Offer") on proximity.
+                    -- The listener + autoConfirm click do the real join.
                     markModeJoin()
                     return
                 end
@@ -1148,6 +1277,7 @@ local function modeTick()
             if root then
                 bot.trialReturn = root.CFrame
             end
+            bot.trialWasIn = false
             if fireRemote(TrialAction, "MenuEnter") then
                 bot.trials += 1
                 bot.trialReturnAt = os.clock()
@@ -1165,9 +1295,13 @@ local function trialReturnStep(now)
     end
     if LocalPlayer:GetAttribute("InTrialLobby")
         or LocalPlayer:GetAttribute("ActiveTrialId") then
+        bot.trialWasIn = true
         return
     end
-    if now - bot.trialReturnAt < 1 then
+    if not bot.trialWasIn then
+        return
+    end
+    if now - bot.trialReturnAt < 8 then
         return
     end
 
@@ -1180,6 +1314,7 @@ local function trialReturnStep(now)
     end
     bot.trialReturn = nil
     bot.trialReturnAt = 0
+    bot.trialWasIn = false
     bot.retreatTeleported = false
     targetModel = nil
 end
@@ -1193,7 +1328,7 @@ if RiftAction and RiftAction.OnClientEvent then
             bot.riftOfferPending = false
             return
         end
-        if id and fireRemote(RiftAction, "Join", id) then
+        if id then
             bot.rifts += 1
             bot.riftOfferPending = false
             markModeJoin()
@@ -1265,6 +1400,18 @@ local function refreshFighterList()
     end
     fighterLabelById = labels
 
+    local function defaultFuseTarget()
+        local best, bestLevel = nil, -1
+        for _, uid in ipairs(values) do
+            local label = labels[uid] or ""
+            local level = tonumber(label:match("Lv(%d+)")) or 0
+            if label:find("|E", 1, true) and level > bestLevel then
+                best, bestLevel = uid, level
+            end
+        end
+        return best or values[1]
+    end
+
     local key = table.concat(values, "|")
     if key ~= lastFighterValuesKey then
         lastFighterValuesKey = key
@@ -1276,7 +1423,8 @@ local function refreshFighterList()
                     and "fuseTargetUid" or "passiveFighterUid"
                 local selected = CFG[field]
                 if selected == "" or not labels[selected] then
-                    selected = values[1]
+                    selected = field == "fuseTargetUid"
+                        and defaultFuseTarget() or values[1]
                     CFG[field] = selected
                 end
                 pcall(function() option:SetValue(selected) end)
@@ -1359,7 +1507,7 @@ local function inventoryTick()
         if #pool > 0 then
             local materials = {}
             for index, fighter in ipairs(pool) do
-                if index > CFG.fuseCount then break end
+                if index > 10 then break end
                 materials[#materials + 1] = fighter.UID
             end
             if #materials > 0 and sendAction("Fuse", target.UID, materials) then
@@ -1414,6 +1562,23 @@ local function inventoryTick()
                 CFG.passiveFighterUid = target
             end
             if target then
+                local altar = findPassiveAltar()
+                if not altar then
+                    if os.clock() - bot.lastAltarTravel >= 15 then
+                        bot.lastAltarTravel = os.clock()
+                        travelToMap(3)
+                    end
+                    return
+                end
+                local root = LocalPlayer.Character
+                    and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                if root then
+                    pcall(function()
+                        root.CFrame = CFrame.new(
+                            altar.Position + Vector3.new(0, 2, 3))
+                    end)
+                end
+
                 local result
                 local ok = pcall(function()
                     result = PassiveRerollRemote:InvokeServer(
@@ -1550,6 +1715,9 @@ local function restoreCollectPosition(now)
     if not bot.collectReturn then
         return
     end
+    if activeMode() or confirmationOpen() then
+        return
+    end
     if now - bot.collectReturnAt < 0.35
         and now - bot.collectStartedAt < 2 then
         return
@@ -1606,6 +1774,9 @@ local function step()
             if bot.retreatTarget and isValidEnemy(bot.retreatTarget)
                 and enemyMatches(bot.retreatTarget) then
                 model = bot.retreatTarget
+            else
+                bot.retreatTarget = nil
+                model = nearestEnemy()
             end
         elseif CFG.lockTarget and targetModel
             and isValidEnemy(targetModel) and enemyMatches(targetModel) then
@@ -1669,6 +1840,7 @@ local function step()
     if now - bot.lastModes >= 5 then
         bot.lastModes = now
         pcall(modeTick)
+    pcall(autoConfirmModes)
     end
 
     if now - bot.lastInventory >= 8 then
@@ -1785,10 +1957,10 @@ end
 farmLeft:AddToggle("AutoAttackToggle", {
     Text = "Auto Attack",
     Default = false,
-    Tooltip = "Turning this on also travels to the selected map if you are elsewhere.",
+    Tooltip = "Attacks enemies in any world or game mode. Map travel is skipped inside modes.",
     Callback = function(value)
         CFG.autoAttack = value
-        if value and currentWorld() ~= CFG.map then
+        if value and not inAnyMode() and currentWorld() ~= CFG.map then
             travelToMap(CFG.map)
         end
     end,
@@ -2032,15 +2204,6 @@ inventoryFuse:AddDropdown("FuseRarityDropdown", {
         end
     end,
 })
-inventoryFuse:AddSlider("FuseCountSlider", {
-    Text = "Fuse materials",
-    Default = 3,
-    Min = 1,
-    Max = 8,
-    Rounding = 0,
-    Callback = function(v) CFG.fuseCount = v end,
-})
-
 inventorySell:AddToggle("AutoSellToggle", {
     Text = "Auto Sell",
     Default = false,
@@ -2121,8 +2284,10 @@ modesLeft:AddToggle("AutoTrialToggle", {
         if not v and TrialAction
             and (LocalPlayer:GetAttribute("InTrialLobby")
                 or LocalPlayer:GetAttribute("ActiveTrialId")) then
-            fireRemote(TrialAction, "Return")
-            bot.trialReturnAt = os.clock()
+            if fireRemote(TrialAction, "Return") then
+                bot.trialWasIn = true
+                bot.trialReturnAt = os.clock()
+            end
         end
     end,
 })
@@ -2146,6 +2311,7 @@ modesLeft:AddToggle("AutoMountToggle", {
 modesRight:AddLabel("Modes run on their own timers.", true)
 modesRight:AddLabel("Raid / Rift join when the portal is open.", true)
 local modesStatus = modesRight:AddLabel("Raid: 0 | Rift: 0 | Trial: 0 | Castle: 0", true, "ModesStatus")
+local modeTimers = modesRight:AddLabel("Timers: --:--", true, "ModeTimers")
 
 --------------------------------------------------------------------------------
 -- TELEPORT UI
@@ -2450,6 +2616,9 @@ updateStatus = function()
             .. " | Raid: " .. bot.raids .. " | Rift: " .. bot.rifts
             .. " | Trial: " .. bot.trials .. " | Castle: " .. bot.castles
             .. " | Unlock: " .. bot.unlocks)
+        if modeTimers then
+            modeTimers:SetText("Timers: " .. modeTimersText())
+        end
     end
     if inventoryMore then
         inventoryMore:SetText("Fuse: " .. bot.fuses .. " | Sell: " .. bot.sells
