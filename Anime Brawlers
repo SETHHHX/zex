@@ -273,12 +273,14 @@ local CFG = {
     autoFuse = false,
     fuseTargetUid = "",
     fuseCount = 3,
+    fuseRarities = { Common = true, Uncommon = true },
     autoSell = false,
     sellRarities = { Common = true, Uncommon = true },
     autoMilestones = false,
     autoPassive = false,
     passiveFighterUid = "",
     passiveTargets = { [1] = true },
+    passiveUseUniversal = false,
     autoStarOpen = false,
     autoCodes = false,
     autoUseItems = false,
@@ -336,6 +338,8 @@ local bot = {
     lastModeJoin = 0,
     lastInventory = 0,
     lastFighterRefresh = 0,
+    lastStream = 0,
+    lastSpawnHop = 0,
     lastPlayerStats = 0,
     lastExtra = 0,
     lastWebhook = 0,
@@ -474,6 +478,81 @@ local function enemyMatches(model)
     return CFG.enemies[npcId] == true
 end
 
+local function wantedEnemyNames()
+    local wanted = {}
+    for id in pairs(CFG.enemies) do
+        wanted[tostring(id)] = true
+        local name = NPC_NAMES[id]
+        if name then
+            wanted[tostring(name)] = true
+        end
+    end
+    if questTargetIds then
+        for id in pairs(questTargetIds) do
+            wanted[tostring(id)] = true
+            local name = NPC_NAMES[id]
+            if name then
+                wanted[tostring(name)] = true
+            end
+        end
+    end
+    return wanted
+end
+
+local function spawnPartsForSelection()
+    local world = GameConfig.Worlds[currentWorld()]
+    local map = world and workspace:FindFirstChild(world.MapName, true)
+    if not map then
+        return {}
+    end
+
+    local containers = {}
+    for _, name in ipairs({ "Spawns Parts", "Spawners" }) do
+        local folder = map:FindFirstChild(name, true)
+        if folder then
+            containers[#containers + 1] = folder
+        end
+    end
+    containers[#containers + 1] = map
+
+    local wanted = wantedEnemyNames()
+    local parts = {}
+    local seen = {}
+    for _, container in ipairs(containers) do
+        for _, part in ipairs(container:GetChildren()) do
+            if part:IsA("BasePart") and not seen[part] then
+                local lower = string.lower(part.Name)
+                if string.find(lower, "spawn", 1, true) then
+                    local match = not next(wanted)
+                    for key in pairs(wanted) do
+                        if string.find(part.Name, key, 1, true) then
+                            match = true
+                            break
+                        end
+                    end
+                    if match then
+                        seen[part] = true
+                        parts[#parts + 1] = part
+                    end
+                end
+            end
+        end
+    end
+    return parts
+end
+
+local function streamEnemySpawns()
+    local parts = spawnPartsForSelection()
+    for index, part in ipairs(parts) do
+        if index > 16 then
+            break
+        end
+        pcall(function()
+            LocalPlayer:RequestStreamAroundAsync(part.Position, 0)
+        end)
+    end
+end
+
 local function nearestEnemy()
     local character = LocalPlayer.Character
     local root = character and character:FindFirstChild("HumanoidRootPart")
@@ -498,6 +577,22 @@ local function nearestEnemy()
             end
         end
     end
+
+    if not best and CFG.teleportToMobs
+        and os.clock() - bot.lastSpawnHop >= 5 then
+        local parts = spawnPartsForSelection()
+        if #parts > 0 then
+            local part = parts[math.random(1, #parts)]
+            bot.lastSpawnHop = os.clock()
+            pcall(function()
+                root.CFrame = CFrame.new(part.Position + Vector3.new(0, 3, 0))
+            end)
+            pcall(function()
+                LocalPlayer:RequestStreamAroundAsync(part.Position, 0)
+            end)
+        end
+    end
+
     return best
 end
 
@@ -1253,7 +1348,8 @@ local function inventoryTick()
         local pool = {}
         for _, fighter in ipairs(entries) do
             if fighter.UID ~= target.UID
-                and not fighter.Equipped and not fighter.Locked then
+                and not fighter.Equipped and not fighter.Locked
+                and not fighter.Starter and CFG.fuseRarities[fighter.Rarity] then
                 pool[#pool + 1] = fighter
             end
         end
@@ -1317,26 +1413,27 @@ local function inventoryTick()
                 target = entries[1].UID
                 CFG.passiveFighterUid = target
             end
-            local requested = next(selected)
             if target then
                 local result
                 local ok = pcall(function()
-                    result = PassiveRerollRemote:InvokeServer(target, nil, requested)
+                    result = PassiveRerollRemote:InvokeServer(
+                        target, nil, CFG.passiveUseUniversal)
                     if result and result.Code == "PassiveLocked" and result.ConfirmToken then
                         result = PassiveRerollRemote:InvokeServer(
-                            target, result.ConfirmToken, requested)
+                            target, result.ConfirmToken, CFG.passiveUseUniversal)
                     end
                     return result
                 end)
                 if ok then
                     bot.passives += 1
                 end
+                local rolled = type(result) == "table" and tonumber(result.PassiveId) or nil
                 if type(result) == "table" and result.Ok
-                    and result.PassiveId and selected[result.PassiveId] then
-                    local definition = passiveDefinitions()[result.PassiveId] or {}
+                    and rolled and selected[rolled] then
+                    local definition = passiveDefinitions()[rolled] or {}
                     local name = type(definition) == "table"
-                        and (definition.Name or tostring(result.PassiveId))
-                        or tostring(result.PassiveId)
+                        and (definition.Name or tostring(rolled))
+                        or tostring(rolled)
                     local option = Options.AutoPassiveToggle
                     if option and type(option.SetValue) == "function" then
                         pcall(function() option:SetValue(false) end)
@@ -1482,6 +1579,11 @@ local function step()
         refreshQuestTarget()
     end
 
+    if now - bot.lastStream >= 5 then
+        bot.lastStream = now
+        pcall(streamEnemySpawns)
+    end
+
     summonStep(now)
     questStep(now)
     collectDropsStep(now)
@@ -1500,7 +1602,13 @@ local function step()
         bot.lastAttack = now
 
         local model = nil
-        if CFG.lockTarget and targetModel and isValidEnemy(targetModel) and enemyMatches(targetModel) then
+        if CFG.autoRetreat then
+            if bot.retreatTarget and isValidEnemy(bot.retreatTarget)
+                and enemyMatches(bot.retreatTarget) then
+                model = bot.retreatTarget
+            end
+        elseif CFG.lockTarget and targetModel
+            and isValidEnemy(targetModel) and enemyMatches(targetModel) then
             model = targetModel
         else
             targetModel = nil
@@ -1508,7 +1616,7 @@ local function step()
         end
 
         if model then
-            if CFG.teleportToMobs then
+            if CFG.teleportToMobs and not CFG.autoRetreat then
                 local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
                 local part = model.PrimaryPart or model:FindFirstChild("HumanoidRootPart")
                 if root and part and (root.Position - part.Position).Magnitude > CFG.teleportRange then
@@ -1911,6 +2019,19 @@ inventoryFuse:AddButton({
     end,
 })
 
+inventoryFuse:AddDropdown("FuseRarityDropdown", {
+    Values = { "Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic", "Secret" },
+    Default = { "Common", "Uncommon" },
+    Multi = true,
+    Text = "Fuse rarities",
+    Tooltip = "Only these rarities are used as materials for the selected target.",
+    Callback = function(v)
+        CFG.fuseRarities = {}
+        for _, rarity in pairs(v or {}) do
+            CFG.fuseRarities[rarity] = true
+        end
+    end,
+})
 inventoryFuse:AddSlider("FuseCountSlider", {
     Text = "Fuse materials",
     Default = 3,
@@ -1974,6 +2095,12 @@ inventoryPassive:AddDropdown("PassiveTargetDropdown", {
             CFG.passiveTargets[tonumber(id) or id] = true
         end
     end,
+})
+inventoryPassive:AddToggle("PassiveUniversalToggle", {
+    Text = "Use Universal Crystal",
+    Default = false,
+    Tooltip = "Spend Universal Crystals instead of the world crystal.",
+    Callback = function(v) CFG.passiveUseUniversal = v end,
 })
 
 --------------------------------------------------------------------------------
