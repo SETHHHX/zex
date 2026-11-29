@@ -1,0 +1,2337 @@
+-- LUNAR - Anime Brawlers
+-- Built around GameRemotes.Action and the live snapshot.
+
+local repo = "https://raw.githubusercontent.com/SETHHHX/Zex-Ui-Lib/main/"
+local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
+
+if not Library:GetIcon("user") then
+    pcall(function()
+        local source = game:HttpGet("https://raw.githubusercontent.com/notpoiu/lucide-roblox-direct/refs/heads/main/source.lua")
+        local icons = loadstring(source)()
+        if type(icons) == "table" and type(icons.GetAsset) == "function" then
+            Library:SetIconModule(icons)
+        end
+    end)
+end
+
+local ThemeManager = loadstring(game:HttpGet(repo .. "addons/ThemeManager.lua"))()
+local SaveManager = loadstring(game:HttpGet(repo .. "addons/SaveManager.lua"))()
+
+local Options = Library.Options
+
+Library.ForceCheckbox = false
+Library.ShowToggleFrameInKeybinds = true
+
+local Window = Library:CreateWindow({
+    Title = "LUNAR",
+    Subtitle = "Anime Brawlers",
+    Footer = "LUNAR",
+    Icon = 114753090358684,
+    NotifySide = "Right",
+    ShowCustomCursor = false,
+    DisableSearch = true,
+    DisableNotificationBell = true,
+    Center = true,
+    AutoShow = true,
+    Closable = true,
+    Minimizable = true,
+    MobileToggleIcon = 114753090358684,
+    MobileToggleSize = 54,
+    ShowMobileButtons = true,
+})
+
+local Tabs = {
+    Farm = Window:AddTab("Auto Farm", "swords"),
+    Quests = Window:AddTab("Quests", "scroll-text"),
+    Summon = Window:AddTab("Summon", "sparkles"),
+    Inventory = Window:AddTab("Inventory", "backpack"),
+    Modes = Window:AddTab("Game Modes", "dices"),
+    Teleport = Window:AddTab("Teleport", "map"),
+    Player = Window:AddTab("Player", "user"),
+    Webhooks = Window:AddTab("Webhooks", "webhook"),
+    Info = Window:AddTab("Info", "gem"),
+    ["UI Settings"] = Window:AddTab("UI Settings", "settings"),
+}
+
+--------------------------------------------------------------------------------
+-- GAME DATA
+--------------------------------------------------------------------------------
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local LocalPlayer = Players.LocalPlayer
+
+local GameConfig = require(ReplicatedStorage.GameConfig)
+local ItemCatalog = require(ReplicatedStorage.ItemCatalog)
+local PassiveConfig = require(ReplicatedStorage.PassiveConfig)
+local MilestoneUpgrades = require(ReplicatedStorage.MilestoneUpgrades)
+local RiftConfig = require(ReplicatedStorage.RiftConfig)
+local CastleEntranceConfig = require(ReplicatedStorage.CastleEntranceConfig)
+local TrialConfig = require(ReplicatedStorage.TrialConfig)
+local IslandPortals = require(ReplicatedStorage.IslandPortals)
+local GameRemotes = ReplicatedStorage.GameRemotes
+local Action = GameRemotes.Action
+local RaidAction = GameRemotes:FindFirstChild("RaidAction")
+local RiftAction = GameRemotes:FindFirstChild("RiftAction")
+local TrialAction = GameRemotes:FindFirstChild("TrialAction")
+local CastleAction = GameRemotes:FindFirstChild("CastleAction")
+local UseInventoryItem = GameRemotes:FindFirstChild("UseInventoryItem")
+local PassiveRerollRemote = GameRemotes:FindFirstChild("PassiveReroll")
+local MountRequest = GameRemotes:FindFirstChild("MountRequest")
+
+local function fireRemote(remote, ...)
+    if not remote then
+        return false
+    end
+    local args = table.pack(...)
+    local ok = pcall(function()
+        remote:FireServer(table.unpack(args, 1, args.n))
+    end)
+    return ok
+end
+
+local HttpService = game:GetService("HttpService")
+
+local function sendWebhookEmbed(title, description, fields, color)
+    local url = CFG.webhookUrl
+    if not url or url == "" then
+        return false
+    end
+    local payload = {
+        username = "lunar",
+        avatar_url = "https://www.roblox.com/asset-thumbnail/image?assetId=99631978572502&width=420&height=420&format=png",
+        embeds = {{
+            title = title,
+            description = description,
+            color = color or 10181046,
+            fields = fields or {},
+            footer = { text = "LUNAR - Anime Brawlers" },
+            timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+        }},
+    }
+    local ok = pcall(function()
+        local body = HttpService:JSONEncode(payload)
+        if type(request) == "function" then
+            request({ Url = url, Method = "POST", Headers = { ["Content-Type"] = "application/json" }, Body = body })
+        else
+            HttpService:PostAsync(url, body, Enum.HttpContentType.ApplicationJson)
+        end
+    end)
+    if ok then
+        bot.webhooks += 1
+    end
+    return ok
+end
+
+local function sendAction(actionName, a, b, c)
+    local ok = pcall(function()
+        if c ~= nil then
+            Action:FireServer(actionName, a, b, c)
+        elseif b ~= nil then
+            Action:FireServer(actionName, a, b)
+        elseif a ~= nil then
+            Action:FireServer(actionName, a)
+        else
+            Action:FireServer(actionName)
+        end
+    end)
+    return ok
+end
+
+local function getSnapshot()
+    for _ = 1, 4 do
+        local ok, data = pcall(function()
+            return GameRemotes.GetSnapshot:InvokeServer()
+        end)
+        if ok and type(data) == "table" then
+            return data
+        end
+        task.wait(0.15)
+    end
+    return nil
+end
+
+local function currentWorld()
+    return tonumber(LocalPlayer:GetAttribute("CurrentWorld")) or 1
+end
+
+local function worldList()
+    local list = {}
+    for id, data in pairs(GameConfig.Worlds or {}) do
+        if type(id) == "number" then
+            list[#list + 1] = id
+        end
+    end
+    table.sort(list)
+    return list
+end
+
+local WORLDS = worldList()
+local WORLD_NAMES = {}
+for _, id in ipairs(WORLDS) do
+    local data = GameConfig.Worlds[id]
+    WORLD_NAMES[id] = data and data.Name or ("World " .. id)
+end
+
+local function npcIdsFor(worldId)
+    local data = GameConfig.Worlds[worldId]
+    local ids = {}
+    if data and data.NPCs then
+        for _, npc in ipairs(data.NPCs) do
+            if npc.Id then
+                ids[#ids + 1] = npc.Id
+            end
+        end
+    end
+    table.sort(ids)
+    return ids
+end
+
+local NPC_NAMES = {}
+for _, id in ipairs(WORLDS) do
+    local data = GameConfig.Worlds[id]
+    for _, npc in ipairs(data and data.NPCs or {}) do
+        if npc.Id then
+            NPC_NAMES[npc.Id] = npc.Name or npc.Id
+        end
+    end
+end
+
+local function gachaEntries()
+    local entries = {}
+    for _, worldId in ipairs(WORLDS) do
+        local data = GameConfig.Worlds[worldId]
+        for _, gacha in ipairs(data and data.Gachas or {}) do
+            entries[#entries + 1] = {
+                worldId = worldId,
+                id = gacha.Id,
+                name = gacha.Name,
+                cost = gacha.Cost,
+                trigger = gacha.TriggerName,
+                index = index,
+            }
+        end
+    end
+    return entries
+end
+
+local GACHAS = gachaEntries()
+
+local ALL_CODES = {}
+for code in pairs(GameConfig.Codes or {}) do
+    ALL_CODES[#ALL_CODES + 1] = tostring(code)
+end
+table.sort(ALL_CODES)
+
+local function findStarPart(entry)
+    if not entry or not entry.trigger then
+        return nil
+    end
+    local ok, objects = pcall(function()
+        return workspace:GetDescendants()
+    end)
+    if not ok or type(objects) ~= "table" then
+        return nil
+    end
+    for _, object in ipairs(objects) do
+        if object.Name == entry.trigger then
+            return object
+        end
+    end
+    return nil
+end
+
+--------------------------------------------------------------------------------
+-- CONFIG
+--------------------------------------------------------------------------------
+
+local CFG = {
+    autoAttack = false,
+    map = 1,
+    teleportMap = 1,
+    enemies = {},
+    teleportToMobs = false,
+    teleportRange = 60,
+    autoRetreat = false,
+    retreatHitDelay = 0.35,
+    retreatPause = 0.12,
+    retreatRange = 2,
+    lockTarget = true,
+    autoQuest = false,
+    questTargeting = true,
+    autoSummon = false,
+    autoCollect = false,
+    summonDelay = 1,
+    gachaIndex = 1,
+    autoEquipBest = false,
+    autoAcceptQuests = true,
+    autoRaid = false,
+    autoRift = false,
+    autoTrial = false,
+    autoCastle = false,
+    autoFuse = false,
+    fuseTargetUid = "",
+    fuseCount = 3,
+    autoSell = false,
+    sellRarities = { Common = true, Uncommon = true },
+    autoMilestones = false,
+    autoPassive = false,
+    passiveFighterUid = "",
+    passiveTargets = { [1] = true },
+    autoStarOpen = false,
+    autoCodes = false,
+    autoUseItems = false,
+    itemId = "",
+    autoMount = false,
+    autoUnlock = false,
+    autoClicker = false,
+    playerStats = false,
+    walkSpeed = 16,
+    jumpPower = 50,
+    webhookEnabled = false,
+    webhookUrl = "",
+    queueOnTeleport = true,
+}
+
+local bot = {
+    attacks = 0,
+    retreats = 0,
+    retreatPhase = 0,
+    retreatAt = 0,
+    retreatTarget = nil,
+    retreatTeleported = false,
+    retreatTeleportAt = 0,
+    collectReturn = nil,
+    collectReturnAt = 0,
+    collectStartedAt = 0,
+    trialReturn = nil,
+    trialReturnAt = 0,
+    riftOfferPending = false,
+    riftOfferAt = 0,
+    summons = 0,
+    equips = 0,
+    quests = 0,
+    targetName = "-",
+    raids = 0,
+    rifts = 0,
+    trials = 0,
+    castles = 0,
+    fuses = 0,
+    sells = 0,
+    milestones = 0,
+    passives = 0,
+    codes = 0,
+    items = 0,
+    mounts = 0,
+    codeSent = {},
+    unlocks = 0,
+    webhooks = 0,
+    summonPhase = 0,
+    summonAt = 0,
+    summonReturn = nil,
+    lastAttack = 0,
+    lastDpc = 0,
+    lastModes = 0,
+    lastModeJoin = 0,
+    lastInventory = 0,
+    lastFighterRefresh = 0,
+    lastPlayerStats = 0,
+    lastExtra = 0,
+    lastWebhook = 0,
+    lastQuest = 0,
+    lastSummon = 0,
+    lastEquip = 0,
+    lastStatus = 0,
+}
+
+local targetModel = nil
+local updateStatus
+
+--------------------------------------------------------------------------------
+-- ANTI AFK + QUEUE ON TELEPORT
+--------------------------------------------------------------------------------
+
+local VirtualUser = game:GetService("VirtualUser")
+local pl = Players.LocalPlayer
+
+if getgenv().CleanAntiAfkConn then
+    pcall(function() getgenv().CleanAntiAfkConn:Disconnect() end)
+    getgenv().CleanAntiAfkConn = nil
+end
+
+getgenv().CleanAntiAfkConn = pl.Idled:Connect(function()
+    pcall(function()
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton2(Vector2.new())
+    end)
+end)
+
+local QUEUE_SCRIPT = 'loadstring(game:HttpGet("https://api.jnkie.com/api/v1/luascripts/public/adff9b33e46197721a37f4d1ad509d418db5cfb1f4899c166f10781be92b5389/download"))()'
+
+local function queueScript()
+    if not CFG.queueOnTeleport or type(queue_on_teleport) ~= "function" then
+        return
+    end
+    pcall(function()
+        queue_on_teleport(QUEUE_SCRIPT)
+    end)
+end
+
+queueScript()
+LocalPlayer.OnTeleport:Connect(function(state)
+    if state == Enum.TeleportState.Started then
+        queueScript()
+    end
+end)
+
+--------------------------------------------------------------------------------
+-- COMBAT
+--------------------------------------------------------------------------------
+
+local function isValidEnemy(model)
+    if not model or not model:IsA("Model") then
+        return false
+    end
+    if model:GetAttribute("RaidInvulnerable") == true then
+        return false
+    end
+    if model:GetAttribute("IsGameNPC") ~= true then
+        return false
+    end
+    if (model:GetAttribute("Health") or 0) <= 0 or model:GetAttribute("Defeated") then
+        return false
+    end
+    if (model:GetAttribute("WorldIndex") or 1) ~= currentWorld() then
+        return false
+    end
+    return true
+end
+
+local questTargetIds = nil
+
+local function refreshQuestTarget()
+    questTargetIds = nil
+    if not CFG.autoQuest or not CFG.questTargeting then
+        return
+    end
+
+    local snapshot = getSnapshot()
+    local progress = snapshot and snapshot.IslandQuestProgress or nil
+    local worldId = currentWorld()
+    local data = progress and (progress[tostring(worldId)] or progress[worldId]) or nil
+    if type(data) ~= "table" or data.Active ~= true or data.ReadyToTurnIn == true then
+        return
+    end
+
+    local info = GameConfig.IslandQuests[worldId]
+    local mission = info and info.Missions and info.Missions[(tonumber(data.Completed) or 0) + 1]
+    if not mission or not mission.Objectives then
+        return
+    end
+
+    local roles = {}
+    for _, objective in ipairs(mission.Objectives) do
+        if objective.Role then
+            roles[objective.Role] = true
+        end
+    end
+    if not next(roles) then
+        return
+    end
+
+    local npcs = GameConfig.Worlds[worldId] and GameConfig.Worlds[worldId].NPCs or {}
+    local ids = {}
+    for _, npc in ipairs(npcs) do
+        if npc.Id and roles[npc.Role] then
+            ids[npc.Id] = true
+        end
+    end
+    if next(ids) then
+        questTargetIds = ids
+    end
+end
+
+local function inAnyMode()
+    return LocalPlayer:GetAttribute("ActiveRaidId") ~= nil
+        or LocalPlayer:GetAttribute("ActiveRiftId") ~= nil
+        or LocalPlayer:GetAttribute("ActiveTrialId") ~= nil
+        or LocalPlayer:GetAttribute("InTrialLobby") == true
+        or LocalPlayer:GetAttribute("ActiveCastleId") ~= nil
+end
+
+local function enemyMatches(model)
+    if inAnyMode() then
+        return true
+    end
+    local npcId = tostring(model:GetAttribute("NPCId"))
+    if questTargetIds then
+        return questTargetIds[npcId] == true
+    end
+    if not next(CFG.enemies) then
+        return true
+    end
+    return CFG.enemies[npcId] == true
+end
+
+local function nearestEnemy()
+    local character = LocalPlayer.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if not root then
+        return nil
+    end
+
+    local folder = workspace:FindFirstChild("LiveNPCs")
+    if not folder then
+        return nil
+    end
+
+    local best, bestDistance = nil, CFG.teleportToMobs and math.huge or 300
+    for _, model in ipairs(folder:GetChildren()) do
+        if isValidEnemy(model) and enemyMatches(model) then
+            local part = model.PrimaryPart or model:FindFirstChild("HumanoidRootPart")
+            if part then
+                local distance = (part.Position - root.Position).Magnitude
+                if distance <= bestDistance then
+                    best, bestDistance = model, distance
+                end
+            end
+        end
+    end
+    return best
+end
+
+local function attackModel(model)
+    if not isValidEnemy(model) then
+        return false
+    end
+    local ok = sendAction("AttackTarget", model)
+    if ok then
+        bot.attacks += 1
+        bot.targetName = tostring(model:GetAttribute("NPCId") or model.Name)
+        targetModel = model
+    end
+    return ok
+end
+
+local function teleportToEnemy(model)
+    local character = LocalPlayer.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    local part = model.PrimaryPart or model:FindFirstChild("HumanoidRootPart")
+    if not (root and part) then
+        return
+    end
+    local direction = root.Position - part.Position
+    if direction.Magnitude > 0.01 then
+        direction = direction.Unit
+    else
+        direction = Vector3.new(1, 0, 0)
+    end
+    local destination = part.Position + direction * (CFG.teleportRange * 0.5) + Vector3.new(0, 3, 0)
+    pcall(function()
+        root.CFrame = CFrame.new(destination, Vector3.new(part.Position.X, destination.Y, part.Position.Z))
+    end)
+end
+
+local function applyPlayerStats()
+    if not CFG.playerStats then
+        return
+    end
+    local character = LocalPlayer.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if not humanoid then
+        return
+    end
+    pcall(function()
+        humanoid.WalkSpeed = CFG.walkSpeed
+        humanoid.JumpPower = CFG.jumpPower
+    end)
+end
+
+LocalPlayer.CharacterAdded:Connect(function(character)
+    character:WaitForChild("Humanoid")
+    task.wait(0.5)
+    applyPlayerStats()
+end)
+
+--------------------------------------------------------------------------------
+-- QUESTS / SUMMON / INVENTORY
+--------------------------------------------------------------------------------
+
+local questPhase = 0
+local questAt = 0
+local questReturn = nil
+local questId = nil
+
+local function questStep(now)
+    if questPhase == 0 then
+        return
+    end
+    if questPhase == 1 and now - questAt >= 1 then
+        if questId and sendAction("AcceptIslandQuest", questId) then
+            bot.quests += 1
+        end
+        questPhase = 2
+        questAt = now
+    elseif questPhase == 2 and now - questAt >= 0.4 then
+        local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+        if root and questReturn then
+            pcall(function()
+                root.CFrame = CFrame.new(questReturn)
+            end)
+        end
+        questReturn = nil
+        questId = nil
+        questPhase = 0
+        bot.lastQuest = now
+        targetModel = nil
+    end
+end
+
+local function groundYNear(model, part, size)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = { model }
+    local origin = Vector3.new(part.Position.X, part.Position.Y + 200, part.Position.Z)
+    local result = workspace:Raycast(origin, Vector3.new(0, -400, 0), params)
+    if result then
+        return result.Position.Y
+    end
+    return part.Position.Y - (size.Y * 0.5)
+end
+
+local function retreatStep(now)
+    if not CFG.autoRetreat or not CFG.autoAttack
+        or bot.summonPhase ~= 0 or questPhase ~= 0 then
+        return
+    end
+
+    local model = bot.retreatTarget
+    if model and (not isValidEnemy(model) or not enemyMatches(model)) then
+        bot.retreatTarget = nil
+        bot.retreatPhase = 0
+        model = nil
+    end
+    if not model then
+        if CFG.lockTarget and targetModel
+            and isValidEnemy(targetModel) and enemyMatches(targetModel) then
+            model = targetModel
+        else
+            model = nearestEnemy()
+        end
+        if not model then
+            return
+        end
+        bot.retreatTarget = model
+        bot.retreatPhase = 0
+        bot.retreatAt = now
+        bot.retreatTeleported = false
+    end
+
+    local root = LocalPlayer.Character
+        and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    local part = model.PrimaryPart or model:FindFirstChild("HumanoidRootPart")
+    if not (root and part) then
+        return
+    end
+
+    local _, size = model:GetBoundingBox()
+    local padding = math.min(1, math.min(size.X, size.Z) * 0.03)
+    local radius = math.max(0.5, CFG.retreatRange) + padding
+    local flat = Vector3.new(
+        root.Position.X - part.Position.X, 0, root.Position.Z - part.Position.Z)
+    local flatDistance = flat.Magnitude
+    if flatDistance > 0.01 then
+        flat = flat.Unit
+    else
+        flat = Vector3.new(1, 0, 0)
+    end
+
+    local ground = groundYNear(model, part, size)
+    local destination = Vector3.new(part.Position.X, ground, part.Position.Z)
+        + flat * radius
+    if not bot.retreatTeleported
+        and os.clock() - bot.retreatTeleportAt >= 2
+        and (flatDistance > radius + 1
+            or math.abs(root.Position.Y - ground) > 4) then
+        pcall(function()
+            root.CFrame = CFrame.new(destination + Vector3.new(0, 3, 0), part.Position)
+            local humanoid = LocalPlayer.Character
+                and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+            if humanoid then
+                humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+            end
+        end)
+        bot.retreatTeleported = true
+        bot.retreatTeleportAt = os.clock()
+    end
+
+    -- Auto Attack is the only one that sends AttackTarget.
+    if bot.retreatPhase == 0 and now - bot.lastAttack <= 0.4 then
+        bot.retreatPhase = 1
+        bot.retreatAt = now
+    elseif bot.retreatPhase == 1 and now - bot.retreatAt >= CFG.retreatHitDelay then
+        if sendAction("Retreat") then
+            bot.retreats += 1
+        end
+        bot.retreatPhase = 2
+        bot.retreatAt = now
+    elseif bot.retreatPhase == 2 and now - bot.retreatAt >= CFG.retreatPause then
+        bot.retreatPhase = 0
+        bot.retreatAt = now
+    end
+end
+
+local function doQuest()
+    if questPhase ~= 0 then
+        return
+    end
+
+    local snapshot = getSnapshot()
+    if not snapshot then
+        return
+    end
+
+    local progress = snapshot.IslandQuestProgress or {}
+    local inWorld = currentWorld()
+    local data = progress[tostring(inWorld)] or progress[inWorld]
+
+    if type(data) ~= "table" then
+        return
+    end
+
+    local info = GameConfig.IslandQuests[inWorld]
+    local missions = info and info.Missions and #info.Missions or 1
+    if (tonumber(data.Completed) or 0) >= missions then
+        return
+    end
+
+    -- Only interact with the NPC of the world you are currently in.
+    -- Never travel to another island to accept or turn in a quest.
+    if data.ReadyToTurnIn ~= true and data.Active == true then
+        return
+    end
+
+    local targetId = inWorld
+
+    local info = GameConfig.IslandQuests[targetId]
+    local folder = workspace:FindFirstChild("NPC Quests")
+    local npc = folder and info and folder:FindFirstChild(info.NPC)
+    if not npc then
+        return
+    end
+
+    local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    local head = npc:FindFirstChild("Head") or npc:FindFirstChild("HumanoidRootPart")
+    if not (root and head) then
+        return
+    end
+
+    questReturn = root.CFrame
+    questId = targetId
+    pcall(function()
+        root.CFrame = CFrame.new(head.Position + Vector3.new(0, 0, 10), head.Position)
+    end)
+    questPhase = 1
+    questAt = os.clock()
+end
+
+local function gachaPrice(entry)
+    if not entry then
+        return 0
+    end
+    local snapshot = getSnapshot()
+    local vip = snapshot and snapshot.Passes and snapshot.Passes.VIP == true
+    local data = GameConfig.Worlds[entry.worldId]
+    local mapInstance = data and workspace:FindFirstChild(data.MapName, true) or nil
+    local ok, price = pcall(function()
+        return GameConfig.GetGachaPrice(entry.worldId, entry.id, vip, mapInstance)
+    end)
+    if ok and type(price) == "number" then
+        return price
+    end
+    return entry.cost or 0
+end
+
+local function summonStep(now)
+    if bot.summonPhase == 0 then
+        return
+    end
+
+    if bot.summonPhase == 1 and now - bot.summonAt >= 0.25 then
+        local entry = GACHAS[CFG.gachaIndex]
+        if entry and sendAction("Gacha", entry.worldId, entry.id) then
+            bot.summons += 1
+        end
+        bot.summonPhase = 2
+        bot.summonAt = now
+    elseif bot.summonPhase == 2 and now - bot.summonAt >= 0.3 then
+        if CFG.autoStarOpen and LocalPlayer:GetAttribute("StarDropInProgress") then
+            sendAction("StarRollFinished")
+        end
+        local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+        if root and bot.summonReturn then
+            pcall(function()
+                root.CFrame = CFrame.new(bot.summonReturn)
+            end)
+        end
+        bot.summonReturn = nil
+        bot.summonPhase = 0
+        targetModel = nil
+        bot.lastSummon = now
+    end
+end
+
+local function doSummon()
+    if bot.summonPhase ~= 0 then
+        return
+    end
+
+    local entry = GACHAS[CFG.gachaIndex]
+    if not entry then
+        return
+    end
+
+    local snapshot = getSnapshot()
+    local yen = snapshot and snapshot.Yen or 0
+    local price = gachaPrice(entry)
+    if yen < price then
+        return
+    end
+
+    local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if not root then
+        return
+    end
+
+    local star = findStarPart(entry)
+    if not star then
+        return
+    end
+
+    local position = star:IsA("BasePart") and star.Position or star:GetPivot().Position
+    if (root.Position - position).Magnitude > 8 then
+        bot.summonReturn = root.CFrame
+        pcall(function()
+            root.CFrame = CFrame.new(position + Vector3.new(0, 3, 4))
+        end)
+    else
+        bot.summonReturn = nil
+    end
+    bot.summonPhase = 1
+    bot.summonAt = os.clock()
+end
+
+local function doEquipBest()
+    if sendAction("EquipBest") then
+        bot.equips += 1
+    end
+end
+
+local function serverWorld()
+    local attribute = tonumber(LocalPlayer:GetAttribute("CurrentWorld"))
+    if attribute then
+        return attribute
+    end
+    local snapshot = getSnapshot()
+    return tonumber(snapshot and snapshot.World) or 1
+end
+
+local function standOn(part)
+    if not part then
+        return false
+    end
+    local root = LocalPlayer.Character
+        and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if not root then
+        return false
+    end
+    return pcall(function()
+        root.CFrame = CFrame.new(part.Position)
+    end)
+end
+
+local function useGate(id)
+    sendAction("BuyIsland", id)
+    local gate = IslandPortals.Gate(id)
+    if gate and standOn(gate) then
+        task.wait(0.2)
+        return sendAction("EnterIslandGate", id)
+    end
+
+    local entry = IslandPortals.Get(id)
+    local portal = entry and IslandPortals.Portal(entry)
+    if portal and standOn(portal) then
+        task.wait(0.2)
+        return sendAction("EnterIslandGate", id)
+    end
+    return false
+end
+
+local function travelToMap(target)
+    if not target then
+        return false
+    end
+
+    local snapshot = getSnapshot()
+    if snapshot and snapshot.Passes and snapshot.Passes.Teleport then
+        return sendAction("Travel", target)
+    end
+
+    local from = serverWorld()
+    if from == target then
+        return true
+    end
+
+    local direction = target > from and 1 or -1
+    local guard = 0
+    while from ~= target and guard < 8 do
+        guard += 1
+        local nextWorld = from + direction
+        if nextWorld < 1 or nextWorld > 7 then
+            break
+        end
+        if not useGate(nextWorld) then
+            break
+        end
+        task.wait(2)
+        local after = serverWorld()
+        if after == from then
+            break
+        end
+        from = after
+    end
+
+    if from == target then
+        return true
+    end
+
+    local entry = IslandPortals.Get(target)
+    local arrival = entry and IslandPortals.Arrival(entry)
+    if arrival then
+        local root = LocalPlayer.Character
+            and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+        if root then
+            pcall(function()
+                root.CFrame = arrival
+            end)
+        end
+    end
+
+    sendAction("Travel", target)
+    return serverWorld() == target
+end
+
+--------------------------------------------------------------------------------
+-- GAME MODES / INVENTORY / EXTRAS
+--------------------------------------------------------------------------------
+
+local function serverTime()
+    local ok, t = pcall(function() return workspace:GetServerTimeNow() end)
+    return ok and t or os.time()
+end
+
+local function moveTo(position)
+    local char = LocalPlayer.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not root or typeof(position) ~= "Vector3" then
+        return false
+    end
+    return pcall(function()
+        root.CFrame = CFrame.new(position + Vector3.new(0, 4, 0))
+    end)
+end
+
+local function riftPortal(world)
+    local cfg = RiftConfig.ForWorld and RiftConfig.ForWorld(world)
+    if type(cfg) ~= "table" then
+        return nil
+    end
+    local map = workspace:FindFirstChild(cfg.EntranceMap)
+    local folder = map and map:FindFirstChild(cfg.EntranceFolder)
+    local visual = folder and folder:FindFirstChild("VacuumRiftVisual")
+    return visual and visual:FindFirstChild("FlatRiftCanvas")
+end
+
+local function activeMode()
+    if LocalPlayer:GetAttribute("ActiveCastleId") then
+        return "castle"
+    end
+    if LocalPlayer:GetAttribute("ActiveRaidId") then
+        return "raid"
+    end
+    if LocalPlayer:GetAttribute("ActiveRiftId") then
+        return "rift"
+    end
+    if LocalPlayer:GetAttribute("ActiveTrialId")
+        or LocalPlayer:GetAttribute("InTrialLobby") then
+        return "trial"
+    end
+    return nil
+end
+
+local function markModeJoin()
+    bot.lastModeJoin = os.clock()
+end
+
+local function modeTick()
+    local mode = activeMode()
+    if mode then
+        if mode == "castle" and CFG.autoCastle and CastleAction then
+            fireRemote(CastleAction, "Sync")
+        end
+        return
+    end
+
+    if bot.summonPhase ~= 0 or questPhase ~= 0 then
+        return
+    end
+    if os.clock() - bot.lastModeJoin < 10 then
+        return
+    end
+
+    local now = serverTime()
+
+    -- 1. Castle: timed event, rarest, highest priority.
+    if CFG.autoCastle and CastleAction then
+        local state = ReplicatedStorage:FindFirstChild("CastleEntranceState")
+        local starts = state and tonumber(state:GetAttribute("StartsAt")) or 0
+        local center = state and state:GetAttribute("Center")
+        if starts > 0 and now >= starts and typeof(center) == "Vector3" then
+            if currentWorld() ~= CastleEntranceConfig.IslandWorld then
+                sendAction("Travel", CastleEntranceConfig.IslandWorld)
+            end
+            moveTo(center)
+            markModeJoin()
+            return
+        end
+    end
+
+    -- 2. Raid: portal window closes soon.
+    if CFG.autoRaid and RaidAction then
+        local state = ReplicatedStorage:FindFirstChild("RaidState")
+        if state and state:GetAttribute("State") == "RAID_FORMING" then
+            local id = state:GetAttribute("RaidId")
+            local world = state:GetAttribute("World")
+            if id and world and now < (tonumber(state:GetAttribute("PortalClosesAt")) or 0) then
+                if fireRemote(RaidAction, "MenuJoin", world, id) then
+                    bot.raids += 1
+                    markModeJoin()
+                    return
+                end
+            end
+        end
+    end
+
+    -- 3. Rift: same idea, needs local portal travel.
+    if CFG.autoRift and RiftAction then
+        local state = ReplicatedStorage:FindFirstChild("RiftState")
+        if state and state:GetAttribute("State") == "FORMING" then
+            local id = state:GetAttribute("RiftId")
+            local world = state:GetAttribute("World")
+            if id and world and now < (tonumber(state:GetAttribute("PortalClosesAt")) or 0) then
+                local portal = riftPortal(world)
+                if portal then
+                    moveTo(portal.Position)
+                    bot.riftOfferPending = true
+                    bot.riftOfferAt = os.clock()
+                    markModeJoin()
+                    return
+                end
+            end
+        end
+    end
+
+    -- 4. Trial: only during its 60s lobby window after LastStartedAt.
+    if CFG.autoTrial and TrialAction and not bot.trialReturn then
+        local state = ReplicatedStorage:FindFirstChild("TrialState")
+        local last = state and tonumber(state:GetAttribute("LastStartedAt")) or 0
+        local grace = tonumber(TrialConfig.LobbyGraceSeconds) or 60
+        if last > 0 and now >= last and now - last < grace then
+            local root = LocalPlayer.Character
+                and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+            if root then
+                bot.trialReturn = root.CFrame
+            end
+            if fireRemote(TrialAction, "MenuEnter") then
+                bot.trials += 1
+                bot.trialReturnAt = os.clock()
+                markModeJoin()
+                return
+            end
+            bot.trialReturn = nil
+        end
+    end
+end
+
+local function trialReturnStep(now)
+    if not bot.trialReturn then
+        return
+    end
+    if LocalPlayer:GetAttribute("InTrialLobby")
+        or LocalPlayer:GetAttribute("ActiveTrialId") then
+        return
+    end
+    if now - bot.trialReturnAt < 1 then
+        return
+    end
+
+    local root = LocalPlayer.Character
+        and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if root then
+        pcall(function()
+            root.CFrame = bot.trialReturn
+        end)
+    end
+    bot.trialReturn = nil
+    bot.trialReturnAt = 0
+    bot.retreatTeleported = false
+    targetModel = nil
+end
+
+if RiftAction and RiftAction.OnClientEvent then
+    RiftAction.OnClientEvent:Connect(function(kind, world, id)
+        if kind ~= "Offer" or not CFG.autoRift then
+            return
+        end
+        if bot.riftOfferPending and os.clock() - bot.riftOfferAt >= 10 then
+            bot.riftOfferPending = false
+            return
+        end
+        if id and fireRemote(RiftAction, "Join", id) then
+            bot.rifts += 1
+            bot.riftOfferPending = false
+            markModeJoin()
+        end
+    end)
+end
+
+if CastleAction and CastleAction.OnClientEvent then
+    CastleAction.OnClientEvent:Connect(function(kind, payload)
+        if not CFG.autoCastle then
+            return
+        end
+        if kind == "Notice" or kind == "Hide" or kind == "TapeDemonRoll" then
+            return
+        end
+        if type(payload) ~= "table" or payload.Phase ~= "CHOOSING" or payload.YourVote then
+            return
+        end
+        if type(payload.Cards) ~= "table" or #payload.Cards == 0 then
+            return
+        end
+        local card = payload.Cards[1]
+        local cardId = type(card) == "table" and card.id or card
+        if cardId and fireRemote(CastleAction, "Choose", payload.Id, payload.Serial, cardId) then
+            bot.castles += 1
+        end
+    end)
+end
+
+local function fighterEntries()
+    local snapshot = getSnapshot()
+    local list = {}
+    for _, fighter in pairs(snapshot and snapshot.Inventory or {}) do
+        if type(fighter) == "table" and fighter.UID then
+            list[#list + 1] = fighter
+        end
+    end
+    return list
+end
+
+local fighterLabelById = {}
+local lastFighterValuesKey = ""
+
+local function refreshFighterList()
+    local snapshot = getSnapshot()
+    if not snapshot or type(snapshot.Inventory) ~= "table" then
+        return false
+    end
+
+    local labels = {}
+    local values = {}
+    for _, fighter in pairs(snapshot.Inventory) do
+        if type(fighter) == "table" and fighter.UID then
+            values[#values + 1] = fighter.UID
+            labels[fighter.UID] = tostring(fighter.Name or "?")
+                .. " [" .. tostring(fighter.Rarity or "?") .. "]"
+                .. " Lv" .. tostring(fighter.Level or 0)
+                .. " DMG" .. tostring(fighter.Damage or 0)
+                .. (fighter.Equipped and " |E" or "")
+                .. (fighter.Locked and " |L" or "")
+        end
+    end
+    table.sort(values, function(a, b)
+        return (labels[a] or "") < (labels[b] or "")
+    end)
+    if #values == 0 then
+        values[1] = "-"
+        labels["-"] = "No fighters"
+    end
+    fighterLabelById = labels
+
+    local key = table.concat(values, "|")
+    if key ~= lastFighterValuesKey then
+        lastFighterValuesKey = key
+        for _, name in ipairs({ "FuseTargetDropdown", "PassiveFighterDropdown" }) do
+            local option = Options[name]
+            if option and type(option.SetValues) == "function" then
+                pcall(function() option:SetValues(values) end)
+                local field = name == "FuseTargetDropdown"
+                    and "fuseTargetUid" or "passiveFighterUid"
+                local selected = CFG[field]
+                if selected == "" or not labels[selected] then
+                    selected = values[1]
+                    CFG[field] = selected
+                end
+                pcall(function() option:SetValue(selected) end)
+            end
+        end
+    end
+    return true
+end
+
+local function formatFighterUid(uid)
+    if uid == "-" and not fighterLabelById["-"] then
+        return "Loading..."
+    end
+    return fighterLabelById[uid] or tostring(uid)
+end
+
+local formatFuseTarget = formatFighterUid
+local formatPassiveFighter = formatFighterUid
+
+local function passiveDefinitions()
+    local definitions = PassiveConfig.Definitions
+    if type(definitions) == "function" then
+        local ok, result = pcall(definitions)
+        return ok and type(result) == "table" and result or {}
+    end
+    return type(definitions) == "table" and definitions or {}
+end
+
+local function passiveValues()
+    local values = {}
+    for id in pairs(passiveDefinitions()) do
+        values[#values + 1] = tonumber(id) or id
+    end
+    table.sort(values)
+    if #values == 0 then
+        values[1] = 1
+    end
+    return values
+end
+
+local function formatPassive(id)
+    local definition = passiveDefinitions()[id] or {}
+    local name = type(definition) == "table"
+        and (definition.Name or definition.DisplayName or definition.Label)
+        or tostring(definition)
+    return tostring(id) .. " - " .. tostring(name or "Passive")
+end
+
+local function inventoryTick()
+    local entries = fighterEntries()
+    refreshFighterList()
+    if #entries == 0 then
+        return
+    end
+
+    if CFG.autoFuse then
+        local target
+        for _, fighter in ipairs(entries) do
+            if fighter.UID == CFG.fuseTargetUid then
+                target = fighter
+                break
+            end
+        end
+        if not target then
+            target = entries[1]
+            CFG.fuseTargetUid = target.UID
+        end
+
+        local pool = {}
+        for _, fighter in ipairs(entries) do
+            if fighter.UID ~= target.UID
+                and not fighter.Equipped and not fighter.Locked then
+                pool[#pool + 1] = fighter
+            end
+        end
+        table.sort(pool, function(a, b)
+            return (tonumber(a.Damage) or 0) < (tonumber(b.Damage) or 0)
+        end)
+        if #pool > 0 then
+            local materials = {}
+            for index, fighter in ipairs(pool) do
+                if index > CFG.fuseCount then break end
+                materials[#materials + 1] = fighter.UID
+            end
+            if #materials > 0 and sendAction("Fuse", target.UID, materials) then
+                bot.fuses += 1
+            end
+        end
+    end
+
+    if CFG.autoSell then
+        local sell = {}
+        for _, fighter in ipairs(entries) do
+            if not fighter.Equipped and not fighter.Locked and not fighter.Starter
+                and not fighter.Shiny and CFG.sellRarities[fighter.Rarity] then
+                sell[#sell + 1] = fighter.UID
+            end
+        end
+        if #sell > 0 and sendAction("SellSelected", sell) then
+            bot.sells += #sell
+        end
+    end
+
+    if CFG.autoMilestones then
+        local snapshot = getSnapshot()
+        local milestones = snapshot and snapshot.Milestones or nil
+        if milestones and MilestoneUpgrades.ClaimableCount and MilestoneUpgrades.ClaimableCount(milestones) > 0 then
+            for id = 1, 41 do
+                if sendAction("ClaimUpgrade", id) then
+                    bot.milestones += 1
+                end
+            end
+        end
+    end
+
+    if CFG.autoPassive and PassiveRerollRemote then
+        local selected = {}
+        for id in pairs(CFG.passiveTargets) do
+            local number = tonumber(id)
+            if number and passiveDefinitions()[number] then
+                selected[number] = true
+            end
+        end
+        if next(selected) then
+            local target
+            for _, fighter in ipairs(entries) do
+                if fighter.UID == CFG.passiveFighterUid then
+                    target = fighter.UID
+                    break
+                end
+            end
+            if not target and entries[1] then
+                target = entries[1].UID
+                CFG.passiveFighterUid = target
+            end
+            local requested = next(selected)
+            if target then
+                local result
+                local ok = pcall(function()
+                    result = PassiveRerollRemote:InvokeServer(target, nil, requested)
+                    if result and result.Code == "PassiveLocked" and result.ConfirmToken then
+                        result = PassiveRerollRemote:InvokeServer(
+                            target, result.ConfirmToken, requested)
+                    end
+                    return result
+                end)
+                if ok then
+                    bot.passives += 1
+                end
+                if type(result) == "table" and result.Ok
+                    and result.PassiveId and selected[result.PassiveId] then
+                    local definition = passiveDefinitions()[result.PassiveId] or {}
+                    local name = type(definition) == "table"
+                        and (definition.Name or tostring(result.PassiveId))
+                        or tostring(result.PassiveId)
+                    local option = Options.AutoPassiveToggle
+                    if option and type(option.SetValue) == "function" then
+                        pcall(function() option:SetValue(false) end)
+                    else
+                        CFG.autoPassive = false
+                    end
+                    pcall(function()
+                        Library:Notify({
+                            Title = "Auto Passive",
+                            Description = "Got " .. tostring(name) .. ". Stopping.",
+                            Time = 4,
+                        })
+                    end)
+                end
+            end
+        end
+    end
+end
+
+local function extrasTick()
+    if CFG.autoStarOpen and LocalPlayer:GetAttribute("StarDropInProgress") then
+        sendAction("StarRollFinished")
+    end
+
+    if CFG.autoCodes then
+        for _, code in ipairs(ALL_CODES) do
+            if not bot.codeSent[code] then
+                if sendAction("RedeemCode", code) then
+                    bot.codeSent[code] = true
+                    bot.codes += 1
+                end
+            end
+        end
+    end
+
+    if CFG.autoUseItems and UseInventoryItem and CFG.itemId ~= "" then
+        local ok = pcall(function()
+            local result = UseInventoryItem:InvokeServer(CFG.itemId, 1)
+            if not result then
+                result = UseInventoryItem:InvokeServer(CFG.itemId)
+            end
+            return result
+        end)
+        if ok then
+            bot.items += 1
+        end
+    end
+
+    if CFG.autoUnlock and not activeMode()
+        and bot.summonPhase == 0 and questPhase == 0 then
+        local nextWorld = currentWorld() + 1
+        local data = GameConfig.Worlds[nextWorld]
+        local snapshot = getSnapshot()
+        if data and data.UnlockCost and snapshot and (tonumber(snapshot.Yen) or 0) >= data.UnlockCost then
+            if sendAction("BuyIsland", nextWorld) then
+                sendAction("EnterIslandGate", nextWorld)
+                bot.unlocks += 1
+            end
+        end
+    end
+end
+
+--------------------------------------------------------------------------------
+-- LOOP
+--------------------------------------------------------------------------------
+
+local lastCollect = 0
+
+local function collectDropsStep(now)
+    if not CFG.autoCollect or bot.summonPhase ~= 0 or questPhase ~= 0
+        or activeMode() or now - lastCollect < 0.25 then
+        return
+    end
+
+    local folder = workspace:FindFirstChild("YenDrops")
+    if not folder then
+        return
+    end
+
+    local root = LocalPlayer.Character
+        and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if not root then
+        return
+    end
+
+    local closest, distance = nil, 300
+    for _, drop in ipairs(folder:GetChildren()) do
+        local owner = drop:GetAttribute("OwnerUserId")
+        if (owner == nil or owner == LocalPlayer.UserId)
+            and drop:GetAttribute("Collecting") ~= true then
+            local position = drop:IsA("BasePart") and drop.Position
+                or drop:GetPivot().Position
+            local d = (position - root.Position).Magnitude
+            if d < distance then
+                closest, distance = position, d
+            end
+        end
+    end
+
+    if closest then
+        if not bot.collectReturn then
+            bot.collectReturn = root.CFrame
+            bot.collectStartedAt = now
+        end
+        pcall(function()
+            root.CFrame = CFrame.new(closest)
+        end)
+        bot.collectReturnAt = now
+        lastCollect = now
+    end
+end
+
+local function restoreCollectPosition(now)
+    if not bot.collectReturn then
+        return
+    end
+    if now - bot.collectReturnAt < 0.35
+        and now - bot.collectStartedAt < 2 then
+        return
+    end
+
+    local root = LocalPlayer.Character
+        and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if root then
+        pcall(function()
+            root.CFrame = bot.collectReturn
+        end)
+    end
+    bot.collectReturn = nil
+    bot.collectReturnAt = 0
+    bot.collectStartedAt = 0
+    bot.retreatTeleported = false
+    targetModel = nil
+end
+
+local lastQuestTarget = 0
+
+local function step()
+    local now = os.clock()
+
+    if now - lastQuestTarget >= 1 then
+        lastQuestTarget = now
+        refreshQuestTarget()
+    end
+
+    summonStep(now)
+    questStep(now)
+    collectDropsStep(now)
+    restoreCollectPosition(now)
+    trialReturnStep(now)
+
+    if CFG.autoRetreat and not activeMode() then
+        retreatStep(now)
+    end
+
+    local attackInterval = CFG.autoRetreat
+        and math.max(0.35, CFG.retreatHitDelay + CFG.retreatPause + 0.05)
+        or 0.35
+    if CFG.autoAttack and bot.summonPhase == 0 and questPhase == 0
+        and now - bot.lastAttack >= attackInterval then
+        bot.lastAttack = now
+
+        local model = nil
+        if CFG.lockTarget and targetModel and isValidEnemy(targetModel) and enemyMatches(targetModel) then
+            model = targetModel
+        else
+            targetModel = nil
+            model = nearestEnemy()
+        end
+
+        if model then
+            if CFG.teleportToMobs then
+                local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                local part = model.PrimaryPart or model:FindFirstChild("HumanoidRootPart")
+                if root and part and (root.Position - part.Position).Magnitude > CFG.teleportRange then
+                    teleportToEnemy(model)
+                end
+            end
+            attackModel(model)
+        end
+    end
+
+    if CFG.autoClicker and bot.summonPhase == 0 and questPhase == 0
+        and now - bot.lastDpc >= 1 / 6 then
+        local root = LocalPlayer.Character
+            and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+        local folder = workspace:FindFirstChild("LiveNPCs")
+        local hasTarget = false
+        if root and folder then
+            for _, model in ipairs(folder:GetChildren()) do
+                if isValidEnemy(model) then
+                    local part = model.PrimaryPart
+                        or model:FindFirstChild("HumanoidRootPart")
+                    if part and (part.Position - root.Position).Magnitude <= 300 then
+                        hasTarget = true
+                        break
+                    end
+                end
+            end
+        end
+        if hasTarget then
+            bot.lastDpc = now
+            sendAction("DPC")
+        end
+    end
+
+    if CFG.autoQuest and questPhase == 0 and not activeMode()
+        and now - bot.lastQuest >= 2 then
+        pcall(doQuest)
+    end
+
+    if CFG.autoSummon and bot.summonPhase == 0 and not activeMode()
+        and now - bot.lastSummon >= CFG.summonDelay then
+        doSummon()
+    end
+
+    if CFG.autoEquipBest and now - bot.lastEquip >= 5 then
+        bot.lastEquip = now
+        doEquipBest()
+    end
+
+    if now - bot.lastModes >= 5 then
+        bot.lastModes = now
+        pcall(modeTick)
+    end
+
+    if now - bot.lastInventory >= 8 then
+        bot.lastInventory = now
+        pcall(inventoryTick)
+    end
+
+    if now - bot.lastFighterRefresh >= 4 then
+        bot.lastFighterRefresh = now
+        pcall(refreshFighterList)
+    end
+
+    if now - bot.lastExtra >= 6 then
+        bot.lastExtra = now
+        pcall(extrasTick)
+    end
+
+    if now - bot.lastPlayerStats >= 1 then
+        bot.lastPlayerStats = now
+        applyPlayerStats()
+    end
+
+    if CFG.webhookEnabled and now - bot.lastWebhook >= 60 then
+        bot.lastWebhook = now
+        local snapshot = getSnapshot()
+        if snapshot then
+            sendWebhookEmbed("LUNAR - Inventory Snapshot", "Current session status.", {
+                { name = "Player", value = LocalPlayer.Name, inline = true },
+                { name = "Yen", value = tostring(snapshot.Yen or 0), inline = true },
+                { name = "World", value = tostring(snapshot.World or currentWorld()), inline = true },
+            }, 10181046)
+        end
+    end
+
+    if now - bot.lastStatus >= 0.5 then
+        bot.lastStatus = now
+        updateStatus()
+    end
+end
+
+RunService.Heartbeat:Connect(function()
+    local ok, err = pcall(step)
+    if not ok then
+        warn("[LUNAR] " .. tostring(err))
+    end
+end)
+
+--------------------------------------------------------------------------------
+-- UI
+--------------------------------------------------------------------------------
+
+local farmLeft = Tabs.Farm:AddGroupbox({ Side = "Left", Name = "Farm Config", IconName = "boxes" })
+local farmRight = Tabs.Farm:AddGroupbox({ Side = "Right", Name = "Farm Status", IconName = "boxes" })
+local farmRetreat = Tabs.Farm:AddGroupbox({ Side = "Right", Name = "Retreat Loop", IconName = "swords" })
+
+local mapValues = {}
+for _, id in ipairs(WORLDS) do
+    mapValues[#mapValues + 1] = id
+end
+
+local function formatWorld(id)
+    local worldId = tonumber(id) or CFG.map or 1
+    local name = WORLD_NAMES[worldId] or ("World " .. tostring(worldId))
+    return name .. " [" .. tostring(worldId) .. "]"
+end
+
+local refreshEnemyDropdown
+
+farmLeft:AddDropdown("MapDropdown", {
+    Values = mapValues,
+    Default = 1,
+    Multi = false,
+    FormatListValue = formatWorld,
+    FormatDisplayValue = formatWorld,
+    Text = "Map",
+    Callback = function(value)
+        CFG.map = value
+        refreshEnemyDropdown(value)
+        travelToMap(value)
+    end,
+})
+
+local function formatEnemy(id)
+    return NPC_NAMES[id] or tostring(id)
+end
+
+farmLeft:AddDropdown("EnemyDropdown", {
+    Values = npcIdsFor(CFG.map),
+    Multi = true,
+    Searchable = true,
+    MaxVisibleDropdownItems = 12,
+    FormatListValue = formatEnemy,
+    FormatDisplayValue = formatEnemy,
+    Text = "Enemies",
+    Tooltip = "Leave empty to attack every enemy.",
+    Callback = function(value)
+        CFG.enemies = value
+        targetModel = nil
+    end,
+})
+
+refreshEnemyDropdown = function(mapId)
+    local values = npcIdsFor(mapId)
+    local option = Options.EnemyDropdown
+    if option and type(option.SetValues) == "function" then
+        pcall(function() option:SetValues(values) end)
+        pcall(function() option:SetValue({}) end)
+    end
+    CFG.enemies = {}
+    targetModel = nil
+    bot.retreatTarget = nil
+end
+
+farmLeft:AddToggle("AutoAttackToggle", {
+    Text = "Auto Attack",
+    Default = false,
+    Tooltip = "Turning this on also travels to the selected map if you are elsewhere.",
+    Callback = function(value)
+        CFG.autoAttack = value
+        if value and currentWorld() ~= CFG.map then
+            travelToMap(CFG.map)
+        end
+    end,
+})
+
+farmLeft:AddToggle("LockTargetToggle", {
+    Text = "Lock Target",
+    Default = true,
+    Callback = function(value)
+        CFG.lockTarget = value
+        targetModel = nil
+    end,
+})
+
+farmLeft:AddToggle("AutoCollectToggle", {
+    Text = "Auto Collect Yen",
+    Default = false,
+    Tooltip = "Moves to dropped yen when no enemy is being attacked.",
+    Callback = function(value)
+        CFG.autoCollect = value
+    end,
+})
+
+farmLeft:AddToggle("TeleportToMobsToggle", {
+    Text = "Teleport to Mobs",
+    Default = false,
+    Callback = function(value)
+        CFG.teleportToMobs = value
+    end,
+})
+
+farmLeft:AddSlider("TeleportRangeSlider", {
+    Text = "Teleport range",
+    Default = 60,
+    Min = 10,
+    Max = 200,
+    Rounding = 0,
+    Callback = function(value)
+        CFG.teleportRange = value
+    end,
+})
+
+local farmStatus = farmRight:AddLabel("Map: - | Enemies: all | World: 1", true, "FarmStatus")
+local farmAction = farmRight:AddLabel("Target: - | Attacks: 0", true, "FarmAction")
+
+farmRetreat:AddToggle("AutoRetreatToggle", {
+    Text = "Auto Retreat Loop",
+    Default = false,
+    Tooltip = "Attack, retreat after the first hit, then attack again until the enemy dies.",
+    Callback = function(value)
+        CFG.autoRetreat = value
+        bot.retreatTarget = nil
+        bot.retreatPhase = 0
+        bot.retreatTeleported = false
+    end,
+})
+farmRetreat:AddSlider("RetreatHitDelaySlider", {
+    Text = "Hit delay (s)",
+    Default = 0.35,
+    Min = 0.05,
+    Max = 1,
+    Rounding = 2,
+    Tooltip = "Time to wait after AttackTarget before Retreat.",
+    Callback = function(value)
+        CFG.retreatHitDelay = value
+    end,
+})
+farmRetreat:AddSlider("RetreatPauseSlider", {
+    Text = "Retreat pause (s)",
+    Default = 0.12,
+    Min = 0.05,
+    Max = 1,
+    Rounding = 2,
+    Callback = function(value)
+        CFG.retreatPause = value
+    end,
+})
+farmRetreat:AddSlider("RetreatRangeSlider", {
+    Text = "Distance to mob",
+    Default = 2,
+    Min = 0.5,
+    Max = 20,
+    Rounding = 1,
+    Tooltip = "Distance from the mob pivot. Keep it low to stay right at its feet.",
+    Callback = function(value)
+        CFG.retreatRange = value
+    end,
+})
+local retreatStatus = farmRetreat:AddLabel("Retreats: 0", true, "RetreatStatus")
+
+local questLeft = Tabs.Quests:AddGroupbox({ Side = "Left", Name = "Island Quests", IconName = "scroll-text" })
+
+questLeft:AddToggle("AutoQuestToggle", {
+    Text = "Auto Quest Chain",
+    Default = false,
+    Callback = function(value)
+        CFG.autoQuest = value
+    end,
+})
+
+questLeft:AddToggle("QuestTargetingToggle", {
+    Text = "Farm Quest Enemies",
+    Default = true,
+    Tooltip = "Attacks the enemy role required by the active mission.",
+    Callback = function(value)
+        CFG.questTargeting = value
+        targetModel = nil
+    end,
+})
+
+questLeft:AddButton({
+    Text = "Accept now",
+    Func = function()
+        doQuest()
+        updateStatus()
+    end,
+})
+local questStatus = questLeft:AddLabel("Quests: 0", true, "QuestStatus")
+
+local summonLeft = Tabs.Summon:AddGroupbox({ Side = "Left", Name = "Star Summon", IconName = "sparkles" })
+local summonStarRight = Tabs.Summon:AddGroupbox({ Side = "Right", Name = "Star Open", IconName = "gem" })
+local summonCodesRight = Tabs.Summon:AddGroupbox({ Side = "Right", Name = "Codes", IconName = "scroll-text" })
+local summonItemsRight = Tabs.Summon:AddGroupbox({ Side = "Right", Name = "Items", IconName = "boxes" })
+local summonAutomationRight = Tabs.Summon:AddGroupbox({ Side = "Right", Name = "Automation", IconName = "settings" })
+
+local gachaValues = {}
+for index, entry in ipairs(GACHAS) do
+    gachaValues[index] = index
+end
+
+local function formatGacha(index)
+    local entry = GACHAS[tonumber(index) or 1]
+    if entry then
+        return tostring(entry.name) .. " | " .. tostring(entry.cost)
+            .. " | " .. tostring(WORLD_NAMES[entry.worldId] or entry.worldId)
+    end
+    return "Star " .. tostring(index)
+end
+
+summonLeft:AddDropdown("GachaDropdown", {
+    Values = gachaValues,
+    Default = 1,
+    Multi = false,
+    FormatListValue = formatGacha,
+    FormatDisplayValue = formatGacha,
+    Text = "Star",
+    Callback = function(value)
+        CFG.gachaIndex = value
+    end,
+})
+
+summonLeft:AddSlider("SummonDelaySlider", {
+    Text = "Summon delay (s)",
+    Default = 1,
+    Min = 0.5,
+    Max = 30,
+    Rounding = 0,
+    Tooltip = "Seconds between summon attempts.",
+    Callback = function(value)
+        CFG.summonDelay = value
+    end,
+})
+
+summonLeft:AddToggle("AutoSummonToggle", {
+    Text = "Auto Summon",
+    Default = false,
+    Callback = function(value)
+        CFG.autoSummon = value
+    end,
+})
+
+summonLeft:AddButton({
+    Text = "Summon now",
+    Func = function()
+        doSummon()
+        updateStatus()
+    end,
+})
+local summonStatus = summonLeft:AddLabel("Pulls: 0", true, "SummonStatus")
+
+local inventoryEquip = Tabs.Inventory:AddGroupbox({ Side = "Left", Name = "Equip & Status", IconName = "backpack" })
+local inventoryFuse = Tabs.Inventory:AddGroupbox({ Side = "Left", Name = "Fuse", IconName = "boxes" })
+local inventorySell = Tabs.Inventory:AddGroupbox({ Side = "Right", Name = "Sell & Upgrades", IconName = "gem" })
+local inventoryPassive = Tabs.Inventory:AddGroupbox({ Side = "Right", Name = "Passives", IconName = "sparkles" })
+
+inventoryEquip:AddToggle("AutoEquipBestToggle", {
+    Text = "Auto Equip Best",
+    Default = false,
+    Callback = function(value)
+        CFG.autoEquipBest = value
+    end,
+})
+
+inventoryEquip:AddButton({
+    Text = "Equip best now",
+    Func = function()
+        doEquipBest()
+        updateStatus()
+    end,
+})
+local inventoryStatus = inventoryEquip:AddLabel("Equips: 0", true, "InventoryStatus")
+local inventoryMore = inventoryEquip:AddLabel("Fuse: 0 | Sell: 0 | Upgrades: 0 | Passive: 0", true, "InventoryMore")
+
+inventoryFuse:AddToggle("AutoFuseToggle", {
+    Text = "Auto Fuse",
+    Default = false,
+    Callback = function(v) CFG.autoFuse = v end,
+})
+
+inventoryFuse:AddDropdown("FuseTargetDropdown", {
+    Values = { "-" },
+    Default = "-",
+    Multi = false,
+    Searchable = true,
+    FormatListValue = formatFuseTarget,
+    FormatDisplayValue = formatFuseTarget,
+    Text = "Fuse target",
+    Tooltip = "The fighter that absorbs the materials. Materials are the weakest unlocked fighters.",
+    Callback = function(v)
+        CFG.fuseTargetUid = v
+    end,
+})
+inventoryFuse:AddButton({
+    Text = "Refresh fighters",
+    Func = function()
+        refreshFighterList()
+        updateStatus()
+    end,
+})
+
+inventoryFuse:AddSlider("FuseCountSlider", {
+    Text = "Fuse materials",
+    Default = 3,
+    Min = 1,
+    Max = 8,
+    Rounding = 0,
+    Callback = function(v) CFG.fuseCount = v end,
+})
+
+inventorySell:AddToggle("AutoSellToggle", {
+    Text = "Auto Sell",
+    Default = false,
+    Callback = function(v) CFG.autoSell = v end,
+})
+inventorySell:AddDropdown("SellRarityDropdown", {
+    Values = { "Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic", "Secret" },
+    Default = { "Common", "Uncommon" },
+    Multi = true,
+    Text = "Sell rarities",
+    Callback = function(v)
+        CFG.sellRarities = {}
+        for _, rarity in pairs(v) do CFG.sellRarities[rarity] = true end
+    end,
+})
+inventorySell:AddToggle("AutoMilestonesToggle", {
+    Text = "Auto Claim Upgrades",
+    Default = false,
+    Callback = function(v) CFG.autoMilestones = v end,
+})
+
+inventoryPassive:AddToggle("AutoPassiveToggle", {
+    Text = "Auto Passive Reroll",
+    Default = false,
+    Callback = function(v) CFG.autoPassive = v end,
+})
+inventoryPassive:AddDropdown("PassiveFighterDropdown", {
+    Values = { "-" },
+    Default = "-",
+    Multi = false,
+    Searchable = true,
+    FormatListValue = formatPassiveFighter,
+    FormatDisplayValue = formatPassiveFighter,
+    Text = "Passive fighter",
+    Tooltip = "The fighter whose passive gets rerolled.",
+    Callback = function(v)
+        CFG.passiveFighterUid = v
+    end,
+})
+inventoryPassive:AddDropdown("PassiveTargetDropdown", {
+    Values = passiveValues(),
+    Default = { 1 },
+    Multi = true,
+    Searchable = true,
+    FormatListValue = formatPassive,
+    FormatDisplayValue = formatPassive,
+    Text = "Passive targets",
+    Tooltip = "Multiple targets. Stops as soon as any selected passive appears.",
+    Callback = function(v)
+        CFG.passiveTargets = {}
+        for _, id in pairs(v or {}) do
+            CFG.passiveTargets[tonumber(id) or id] = true
+        end
+    end,
+})
+
+--------------------------------------------------------------------------------
+-- GAME MODES UI
+--------------------------------------------------------------------------------
+
+local modesLeft = Tabs.Modes:AddGroupbox({ Side = "Left", Name = "Modes", IconName = "dices" })
+local modesRight = Tabs.Modes:AddGroupbox({ Side = "Right", Name = "Mode Status", IconName = "dices" })
+
+modesLeft:AddToggle("AutoRaidToggle", { Text = "Auto Raid", Default = false, Callback = function(v) CFG.autoRaid = v end })
+modesLeft:AddToggle("AutoRiftToggle", { Text = "Auto Rift", Default = false, Callback = function(v) CFG.autoRift = v end })
+modesLeft:AddToggle("AutoTrialToggle", {
+    Text = "Auto Trial",
+    Default = false,
+    Tooltip = "Only enters during the 60s lobby window. Turning it off returns you to the world.",
+    Callback = function(v)
+        CFG.autoTrial = v
+        if not v and TrialAction
+            and (LocalPlayer:GetAttribute("InTrialLobby")
+                or LocalPlayer:GetAttribute("ActiveTrialId")) then
+            fireRemote(TrialAction, "Return")
+            bot.trialReturnAt = os.clock()
+        end
+    end,
+})
+modesLeft:AddToggle("AutoCastleToggle", { Text = "Auto Castle", Default = false, Callback = function(v) CFG.autoCastle = v end })
+modesLeft:AddToggle("AutoUnlockToggle", {
+    Text = "Auto Unlock Worlds",
+    Default = false,
+    Callback = function(v) CFG.autoUnlock = v end,
+})
+modesLeft:AddToggle("AutoMountToggle", {
+    Text = "Auto Mount",
+    Default = false,
+    Callback = function(v)
+        CFG.autoMount = v
+        if v and fireRemote(MountRequest) then
+            bot.mounts += 1
+        end
+    end,
+})
+
+modesRight:AddLabel("Modes run on their own timers.", true)
+modesRight:AddLabel("Raid / Rift join when the portal is open.", true)
+local modesStatus = modesRight:AddLabel("Raid: 0 | Rift: 0 | Trial: 0 | Castle: 0", true, "ModesStatus")
+
+--------------------------------------------------------------------------------
+-- TELEPORT UI
+--------------------------------------------------------------------------------
+
+local teleportLeft = Tabs.Teleport:AddGroupbox({ Side = "Left", Name = "Worlds", IconName = "map" })
+local teleportRight = Tabs.Teleport:AddGroupbox({ Side = "Right", Name = "Current World", IconName = "map" })
+
+teleportLeft:AddDropdown("TeleportMapDropdown", {
+    Values = mapValues,
+    Default = CFG.map,
+    Multi = false,
+    FormatListValue = formatWorld,
+    FormatDisplayValue = formatWorld,
+    Text = "Map",
+    Callback = function(value)
+        CFG.teleportMap = value
+        updateStatus()
+    end,
+})
+teleportLeft:AddButton({
+    Text = "Teleport now",
+    Func = function()
+        local target = CFG.teleportMap or CFG.map
+        if travelToMap(target) then
+            CFG.map = target
+            refreshEnemyDropdown(target)
+            Library:Notify({
+                Title = "Teleport",
+                Description = "Traveling to " .. tostring(WORLD_NAMES[target] or target),
+                Time = 3,
+            })
+        else
+            Library:Notify({
+                Title = "Teleport",
+                Description = "Travel was rejected by the game.",
+                Time = 3,
+            })
+        end
+        updateStatus()
+    end,
+})
+teleportLeft:AddLabel("Travel uses the same wire as the farm map dropdown.", true)
+local teleportStatus = teleportRight:AddLabel("Current: - | Selected: -", true, "TeleportStatus")
+
+--------------------------------------------------------------------------------
+-- PLAYER UI
+--------------------------------------------------------------------------------
+
+local playerLeft = Tabs.Player:AddGroupbox({ Side = "Left", Name = "Movement", IconName = "user" })
+local playerRight = Tabs.Player:AddGroupbox({ Side = "Right", Name = "Player Status", IconName = "user" })
+
+playerLeft:AddToggle("PlayerStatsToggle", {
+    Text = "Apply Player Stats",
+    Default = false,
+    Tooltip = "Applies WalkSpeed and JumpPower, including after respawn.",
+    Callback = function(value)
+        CFG.playerStats = value
+        applyPlayerStats()
+    end,
+})
+playerLeft:AddSlider("WalkSpeedSlider", {
+    Text = "Walk speed",
+    Default = 16,
+    Min = 1,
+    Max = 200,
+    Rounding = 0,
+    Callback = function(value)
+        CFG.walkSpeed = value
+        applyPlayerStats()
+    end,
+})
+playerLeft:AddSlider("JumpPowerSlider", {
+    Text = "Jump power",
+    Default = 50,
+    Min = 0,
+    Max = 200,
+    Rounding = 0,
+    Callback = function(value)
+        CFG.jumpPower = value
+        applyPlayerStats()
+    end,
+})
+playerLeft:AddButton({
+    Text = "Apply now",
+    Func = function()
+        applyPlayerStats()
+    end,
+})
+local playerStatus = playerRight:AddLabel("Speed: - | Jump: -", true, "PlayerStatus")
+
+--------------------------------------------------------------------------------
+-- SUMMON EXTRAS UI
+--------------------------------------------------------------------------------
+
+summonStarRight:AddToggle("AutoStarOpenToggle", {
+    Text = "Auto Open Star",
+    Default = false,
+    Tooltip = "Ends the star reveal after a summon so rewards are collected and the next roll can start.",
+    Callback = function(v) CFG.autoStarOpen = v end,
+})
+summonStarRight:AddLabel("Works with Auto Summon.", true)
+
+summonCodesRight:AddToggle("AutoRedeemToggle", {
+    Text = "Auto Redeem Codes",
+    Default = false,
+    Tooltip = "Redeems every active code from the game's own code list automatically.",
+    Callback = function(v) CFG.autoCodes = v end,
+})
+summonCodesRight:AddButton({
+    Text = "Redeem now",
+    Func = function()
+        for _, code in ipairs(ALL_CODES) do
+            if not bot.codeSent[code] then
+                if sendAction("RedeemCode", code) then
+                    bot.codeSent[code] = true
+                    bot.codes += 1
+                end
+            end
+        end
+        updateStatus()
+    end,
+})
+local codesStatus = summonCodesRight:AddLabel(
+    "Codes: 0 / " .. tostring(#ALL_CODES), true, "CodesStatus")
+
+local useItemValues = {}
+for id, data in pairs(ItemCatalog.Items or {}) do
+    if type(data) == "table" and data.Consumable then
+        useItemValues[#useItemValues + 1] = id
+    end
+end
+table.sort(useItemValues, function(a, b)
+    local da = ItemCatalog.Items[a] or {}
+    local db = ItemCatalog.Items[b] or {}
+    return tostring(da.Name or a) < tostring(db.Name or b)
+end)
+if #useItemValues == 0 then
+    useItemValues[1] = "-"
+end
+
+local function formatUseItem(id)
+    if id == "-" then
+        return "No items"
+    end
+    local data = ItemCatalog.Items[id] or {}
+    return tostring(data.Name or id) .. " [" .. tostring(id) .. "]"
+end
+
+summonItemsRight:AddToggle("AutoUseItemsToggle", {
+    Text = "Auto Use Items",
+    Default = false,
+    Callback = function(v) CFG.autoUseItems = v end,
+})
+summonItemsRight:AddDropdown("UseItemDropdown", {
+    Values = useItemValues,
+    Default = useItemValues[1],
+    Multi = false,
+    Searchable = true,
+    FormatListValue = formatUseItem,
+    FormatDisplayValue = formatUseItem,
+    Text = "Item",
+    Tooltip = "Consumable items from the game catalog.",
+    Callback = function(v)
+        CFG.itemId = v
+    end,
+})
+
+summonAutomationRight:AddToggle("AutoClickerToggle", {
+    Text = "Auto Clicker",
+    Default = false,
+    Tooltip = "Fires the real damage-click action up to 6 times per second on your target.",
+    Callback = function(v)
+        CFG.autoClicker = v
+    end,
+})
+
+--------------------------------------------------------------------------------
+-- WEBHOOKS UI
+--------------------------------------------------------------------------------
+
+local webhookLeft = Tabs.Webhooks:AddGroupbox({ Side = "Left", Name = "Tracker", IconName = "webhook" })
+
+webhookLeft:AddInput("WebhookUrlInput", {
+    Default = "",
+    Numeric = false,
+    Finished = false,
+    ClearTextOnFocus = false,
+    Text = "Webhook URL",
+    Placeholder = "https://discord.com/api/webhooks/...",
+    Callback = function(v) CFG.webhookUrl = v end,
+})
+webhookLeft:AddToggle("WebhookEnabledToggle", { Text = "Inventory Tracker", Default = false, Callback = function(v) CFG.webhookEnabled = v end })
+webhookLeft:AddButton({ Text = "Test webhook", Func = function() sendWebhookEmbed("LUNAR - Test", "Webhook connection is working.", {}, 5793266) end })
+local webhookStatus = webhookLeft:AddLabel("Webhook: idle | Sent: 0", true, "WebhookStatus")
+
+local infoLeft = Tabs.Info:AddGroupbox({ Side = "Left", Name = "LUNAR", IconName = "gem" })
+
+infoLeft:AddLabel("LUNAR", true)
+infoLeft:AddLabel("Anime Brawlers - automation suite", true)
+infoLeft:AddDivider()
+infoLeft:AddLabel("Priority", true)
+infoLeft:AddLabel("Island Quest > Summon > Auto Farm > Inventory", true)
+infoLeft:AddDivider()
+infoLeft:AddToggle("QueueOnTeleportToggle", {
+    Text = "Queue On Teleport",
+    Default = true,
+    Callback = function(value)
+        CFG.queueOnTeleport = value
+        if value then
+            queueScript()
+        else
+            pcall(function()
+                if type(clearqueueonteleport) == "function" then clearqueueonteleport() end
+            end)
+        end
+    end,
+})
+infoLeft:AddLabel("Anti AFK", true)
+infoLeft:AddLabel("Active. Idles are handled by VirtualUser input.", true)
+
+local menuGroup = Tabs["UI Settings"]:AddGroupbox({ Side = "Left", Name = "Menu", IconName = "wrench" })
+menuGroup:AddToggle("KeybindMenuOpen", {
+    Default = Library.KeybindFrame.Visible,
+    Text = "Open Keybind Menu",
+    Callback = function(value) Library.KeybindFrame.Visible = value end,
+})
+menuGroup:AddToggle("AlwaysOnTop", {
+    Text = "Always On Top",
+    Default = Window.AlwaysOnTop,
+    Callback = function(value) Window:SetAlwaysOnTop(value) end,
+})
+menuGroup:AddDropdown("NotificationSide", {
+    Values = { "Left", "Right" },
+    Default = "Right",
+    Text = "Notification Side",
+    Callback = function(value) Library:SetNotifySide(value) end,
+})
+menuGroup:AddDropdown("DPIDropdown", {
+    Values = { "50%", "75%", "100%", "125%", "150%", "175%", "200%" },
+    Default = "100%",
+    Text = "DPI Scale",
+    Callback = function(value)
+        value = value:gsub("%%", "")
+        Library:SetDPIScale(tonumber(value))
+    end,
+})
+menuGroup:AddLabel("Menu bind")
+    :AddKeyPicker("MenuKeybind", { Default = "RightShift", NoUI = true, Text = "Menu keybind" })
+menuGroup:AddButton("Unload", function() Library:Unload() end)
+
+Library.ToggleKeybind = Options.MenuKeybind
+
+ThemeManager:SetLibrary(Library)
+SaveManager:SetLibrary(Library)
+SaveManager:IgnoreThemeSettings()
+SaveManager:SetIgnoreIndexes({ "MenuKeybind" })
+ThemeManager:SetFolder("Lunar")
+SaveManager:SetFolder("Lunar/AnimeBrawlers")
+SaveManager:SetSubFolder("autofarm")
+SaveManager:BuildConfigSection(Tabs["UI Settings"])
+ThemeManager:ApplyToTab(Tabs["UI Settings"])
+SaveManager:LoadAutoloadConfig()
+
+--------------------------------------------------------------------------------
+-- STATUS
+--------------------------------------------------------------------------------
+
+updateStatus = function()
+    local snapshot = getSnapshot()
+    local world = snapshot and snapshot.World or currentWorld()
+    local enemyCount = 0
+    for _ in pairs(CFG.enemies) do enemyCount += 1 end
+
+    farmStatus:SetText("Map: " .. tostring(WORLD_NAMES[CFG.map] or CFG.map)
+        .. " | Enemies: " .. (enemyCount > 0 and enemyCount or "all")
+        .. " | World: " .. tostring(world))
+    if teleportStatus then
+        teleportStatus:SetText("Current: " .. tostring(world)
+            .. " | Selected: " .. tostring(WORLD_NAMES[CFG.teleportMap] or CFG.teleportMap))
+    end
+    if playerStatus then
+        local humanoid = LocalPlayer.Character
+            and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+        playerStatus:SetText("Speed: " .. tostring(humanoid and humanoid.WalkSpeed or "-")
+            .. " | Jump: " .. tostring(humanoid and humanoid.JumpPower or "-")
+            .. " | Applied: " .. tostring(CFG.playerStats))
+    end
+    farmAction:SetText("Target: " .. bot.targetName .. " | Attacks: " .. bot.attacks)
+    if retreatStatus then
+        retreatStatus:SetText("Retreats: " .. bot.retreats
+            .. " | Loop: " .. tostring(CFG.autoRetreat))
+    end
+    questStatus:SetText("Quests: " .. bot.quests)
+    summonStatus:SetText("Pulls: " .. bot.summons)
+    if codesStatus then
+        codesStatus:SetText("Codes: " .. bot.codes .. " / " .. tostring(#ALL_CODES))
+    end
+    inventoryStatus:SetText("Equips: " .. bot.equips)
+    if modesStatus then
+        modesStatus:SetText("Active: " .. tostring(activeMode() or "-")
+            .. " | Raid: " .. bot.raids .. " | Rift: " .. bot.rifts
+            .. " | Trial: " .. bot.trials .. " | Castle: " .. bot.castles
+            .. " | Unlock: " .. bot.unlocks)
+    end
+    if inventoryMore then
+        inventoryMore:SetText("Fuse: " .. bot.fuses .. " | Sell: " .. bot.sells
+            .. " | Upgrades: " .. bot.milestones .. " | Passive: " .. bot.passives)
+    end
+    if webhookStatus then
+        webhookStatus:SetText("Webhook: " .. (CFG.webhookEnabled and "on" or "idle")
+            .. " | Sent: " .. bot.webhooks)
+    end
+end
+
+updateStatus()
