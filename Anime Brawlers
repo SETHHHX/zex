@@ -141,17 +141,47 @@ local function sendAction(actionName, a, b, c)
     return ok
 end
 
-local function getSnapshot()
-    for _ = 1, 4 do
+-- GetSnapshot puede quedarse colgado si se invoca demasiado seguido. Un solo
+-- hilo en vuelo + cache de 0.75 s evita colgar el Heartbeat y multiplicar llamadas.
+local snapshotCache = nil
+local snapshotAt = 0
+local snapshotPending = false
+local snapshotPendingAt = 0
+local SNAPSHOT_HANG = 5
+
+local function refreshSnapshot()
+    -- Si la llamada anterior nunca volvio, se da por muerta y se relanza.
+    if snapshotPending and tick() - snapshotPendingAt < SNAPSHOT_HANG then
+        return
+    end
+    snapshotPending = true
+    snapshotPendingAt = tick()
+    task.spawn(function()
         local ok, data = pcall(function()
             return GameRemotes.GetSnapshot:InvokeServer()
         end)
         if ok and type(data) == "table" then
-            return data
+            snapshotCache = data
+            snapshotAt = tick()
         end
-        task.wait(0.15)
+        snapshotPending = false
+    end)
+end
+
+local function getSnapshot(force)
+    local now = tick()
+    if snapshotCache then
+        if force or now - snapshotAt >= 0.75 then
+            refreshSnapshot()
+        end
+        return snapshotCache
     end
-    return nil
+    refreshSnapshot()
+    local deadline = now + 2
+    while tick() < deadline and not snapshotCache do
+        task.wait(0.05)
+    end
+    return snapshotCache
 end
 
 local function currentWorld()
@@ -355,6 +385,11 @@ local bot = {
 
 local targetModel = nil
 local updateStatus
+
+-- Debug/control surface: permite inspeccionar y forzar flags desde consola.
+if type(getgenv) == "function" then
+    getgenv().LUNAR = { CFG = CFG, bot = bot, getSnapshot = getSnapshot, sendAction = sendAction }
+end
 
 --------------------------------------------------------------------------------
 -- ANTI AFK + QUEUE ON TELEPORT
@@ -1358,8 +1393,8 @@ if CastleAction and CastleAction.OnClientEvent then
     end)
 end
 
-local function fighterEntries()
-    local snapshot = getSnapshot()
+local function fighterEntries(snapshot)
+    snapshot = snapshot or getSnapshot()
     local list = {}
     for _, fighter in pairs(snapshot and snapshot.Inventory or {}) do
         if type(fighter) == "table" and fighter.UID then
@@ -1372,8 +1407,8 @@ end
 local fighterLabelById = {}
 local lastFighterValuesKey = ""
 
-local function refreshFighterList()
-    local snapshot = getSnapshot()
+local function refreshFighterList(snapshot)
+    snapshot = snapshot or getSnapshot()
     if not snapshot or type(snapshot.Inventory) ~= "table" then
         return false
     end
@@ -1473,45 +1508,113 @@ local function formatPassive(id)
     return tostring(id) .. " - " .. tostring(name or "Passive")
 end
 
+local MAX_FIGHTER_LEVEL = tonumber((GameConfig.Game or {}).MaxFighterLevel) or 80
+local FUSE_MATERIAL_LIMIT = 10
+
+local function fuseReady(fighter)
+    return fighter ~= nil
+        and not fighter.Starter
+        and (tonumber(fighter.Level) or 1) < MAX_FIGHTER_LEVEL
+end
+
+-- El servidor responde (ok, mensaje, data, categoria). Solo "FighterFeed"
+-- confirma un fuse real; el pcall de sendAction no prueba nada.
+local connections = getgenv().LUNAR_CONNS
+if type(connections) ~= "table" then
+    connections = {}
+    if type(getgenv) == "function" then
+        getgenv().LUNAR_CONNS = connections
+    end
+end
+for _, conn in ipairs(connections) do
+    pcall(function() conn:Disconnect() end)
+end
+table.clear(connections)
+
+if Action and GameRemotes:FindFirstChild("ActionResult") then
+    local conn = GameRemotes.ActionResult.OnClientEvent:Connect(
+        function(ok, message, _data, category)
+            if category == "FighterFeed" then
+                -- Marca de tiempo: el proximo fuse espera un snapshot posterior
+                -- a esta respuesta, para no reenviar UIDs ya consumidos.
+                bot.fuseStamp = tick()
+                if ok then
+                    bot.fuses += 1
+                else
+                    bot.fuseErrors = (bot.fuseErrors or 0) + 1
+                    bot.fuseMessage = tostring(message)
+                end
+            end
+        end)
+    connections[#connections + 1] = conn
+end
+
 local function inventoryTick()
-    local entries = fighterEntries()
-    refreshFighterList()
+    local snapshot = getSnapshot()
+    local entries = fighterEntries(snapshot)
     if #entries == 0 then
         return
     end
+    refreshFighterList(snapshot)
 
-    if CFG.autoFuse then
+    if CFG.autoFuse and tick() >= (bot.fuseWaitAt or 0)
+        and snapshotAt > (bot.fuseStamp or 0) then
         local target
-        for _, fighter in ipairs(entries) do
-            if fighter.UID == CFG.fuseTargetUid then
-                target = fighter
-                break
+        if CFG.fuseTargetUid ~= "" then
+            for _, fighter in ipairs(entries) do
+                if fighter.UID == CFG.fuseTargetUid then
+                    target = fighter
+                    break
+                end
             end
-        end
-        if not target then
-            target = entries[1]
-            CFG.fuseTargetUid = target.UID
         end
 
-        local pool = {}
-        for _, fighter in ipairs(entries) do
-            if fighter.UID ~= target.UID
-                and not fighter.Equipped and not fighter.Locked
-                and not fighter.Starter and CFG.fuseRarities[fighter.Rarity] then
-                pool[#pool + 1] = fighter
+        -- Si el target guardado no sirve (starter, nivel maximo, ya no existe),
+        -- se elige uno valido: equipado primero, luego el de mayor nivel.
+        if not fuseReady(target) then
+            local best, bestScore = nil, -1
+            for _, fighter in ipairs(entries) do
+                if fuseReady(fighter) then
+                    local score = (tonumber(fighter.Level) or 0)
+                        + (fighter.Equipped and 1000 or 0)
+                    if score > bestScore then
+                        best, bestScore = fighter, score
+                    end
+                end
+            end
+            target = best
+            if target then
+                CFG.fuseTargetUid = target.UID
             end
         end
-        table.sort(pool, function(a, b)
-            return (tonumber(a.Damage) or 0) < (tonumber(b.Damage) or 0)
-        end)
-        if #pool > 0 then
-            local materials = {}
-            for index, fighter in ipairs(pool) do
-                if index > 10 then break end
-                materials[#materials + 1] = fighter.UID
+
+        if target then
+            local pool = {}
+            for _, fighter in ipairs(entries) do
+                if fighter.UID ~= target.UID
+                    and not fighter.Equipped and not fighter.Locked
+                    and not fighter.Starter and not fighter.Shiny
+                    and CFG.fuseRarities[fighter.Rarity] then
+                    pool[#pool + 1] = fighter
+                end
             end
-            if #materials > 0 and sendAction("Fuse", target.UID, materials) then
-                bot.fuses += 1
+            table.sort(pool, function(a, b)
+                return (tonumber(a.Damage) or 0) < (tonumber(b.Damage) or 0)
+            end)
+            if #pool > 0 then
+                local materials = {}
+                for index, fighter in ipairs(pool) do
+                    if index > FUSE_MATERIAL_LIMIT then break end
+                    materials[#materials + 1] = fighter.UID
+                end
+                bot.fusePool = #materials
+                bot.fuseWaitAt = tick() + 2
+                bot.fuseStamp = tick()
+                sendAction("Fuse", target.UID, materials)
+            else
+                -- Sin candidatos no se dispara nada: target existe pero no hay
+                -- materiales desbloqueados de las rarezas marcadas.
+                bot.fusePool = 0
             end
         end
     end
@@ -1881,12 +1984,23 @@ local function step()
     end
 end
 
-RunService.Heartbeat:Connect(function()
+local heartbeat = RunService.Heartbeat:Connect(function()
     local ok, err = pcall(step)
     if not ok then
         warn("[LUNAR] " .. tostring(err))
     end
 end)
+connections[#connections + 1] = heartbeat
+
+if type(getgenv) == "function" and type(getgenv().LUNAR) == "table" then
+    getgenv().LUNAR.connections = connections
+    getgenv().LUNAR.stop = function()
+        for _, conn in ipairs(connections) do
+            pcall(function() conn:Disconnect() end)
+        end
+        table.clear(connections)
+    end
+end
 
 --------------------------------------------------------------------------------
 -- UI
