@@ -1,0 +1,3408 @@
+
+
+local repo = "https://raw.githubusercontent.com/SETHHHX/Zex-Ui-Lib/main/"
+
+-- Reload guard: unload the previous instance before building a new one
+if getgenv().ZexAW and getgenv().ZexAW.Library then
+	pcall(function()
+		getgenv().ZexAW.Library:Unload()
+	end)
+end
+
+local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
+
+if not Library:GetIcon("user") then
+	pcall(function()
+		local source = game:HttpGet("https://raw.githubusercontent.com/notpoiu/lucide-roblox-direct/refs/heads/main/source.lua")
+		local icons = loadstring(source)()
+		if type(icons) == "table" and type(icons.GetAsset) == "function" then
+			Library:SetIconModule(icons)
+		end
+	end)
+end
+
+local ThemeManager = loadstring(game:HttpGet(repo .. "addons/ThemeManager.lua"))()
+local SaveManager = loadstring(game:HttpGet(repo .. "addons/SaveManager.lua"))()
+
+local Options = Library.Options
+local Toggles = Library.Toggles
+
+Library.ForceCheckbox = false
+Library.ShowToggleFrameInKeybinds = true
+
+local Window = Library:CreateWindow({
+	Title = "LUNAR",
+	Subtitle = "Anime Warlords Simulator",
+	Footer = "LUNAR",
+	Icon = 99631978572502,
+	NotifySide = "Right",
+	ShowCustomCursor = false,
+	DisableSearch = true,
+	DisableNotificationBell = true,
+	Center = true,
+	AutoShow = true,
+	Closable = true,
+	Minimizable = true,
+	MobileToggleIcon = 99631978572502,
+	MobileToggleSize = 54,
+	ShowMobileButtons = true,
+	Snow = true,
+	SnowCount = 28,
+})
+
+local Tabs = {
+	Farm = Window:AddTab("Auto Farm", "swords"),
+	Dungeon = Window:AddTab("Dungeon", "castle"),
+	Eggs = Window:AddTab("Eggs", "egg"),
+	Rewards = Window:AddTab("Rewards", "gift"),
+	Traits = Window:AddTab("Traits", "sparkles"),
+	Misc = Window:AddTab("Misc", "wrench"),
+	["UI Settings"] = Window:AddTab("UI Settings", "settings"),
+}
+
+-- ============================================================
+-- GAME BINDINGS
+-- ============================================================
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local TeleportService = game:GetService("TeleportService")
+
+local LP = Players.LocalPlayer
+
+local Game = {
+	Ready = false,
+	Knit = nil,
+	Enemy = nil,
+	Egg = nil,
+	World = nil,
+	Data = nil,
+	Warrior = nil,
+	DungeonCtl = nil,
+	UICtl = nil,
+	Dungeon = nil,
+	Battle = nil,
+	Trait = nil,
+	Social = nil,
+	Items = nil,
+	Services = {},
+	Profile = nil,
+	Worlds = {},
+	EnemyData = {},
+	EggData = {},
+	TraitList = nil,
+	TraitData = {},
+}
+
+local function loadList(name)
+	local ok, mod = pcall(function()
+		return require(ReplicatedStorage.Shared.List.Items[name])
+	end)
+	if ok and type(mod) == "table" then
+		return mod.list or mod
+	end
+	return {}
+end
+
+local function initGame()
+	local ok, err = pcall(function()
+		Game.Knit = require(ReplicatedStorage.Packages.Knit)
+		Game.Enemy = Game.Knit.GetController("EnemyController")
+		Game.Egg = Game.Knit.GetController("EggController")
+		Game.World = Game.Knit.GetController("WorldController")
+		Game.Data = Game.Knit.GetController("DataController")
+		Game.Warrior = Game.Knit.GetController("WarriorController")
+		Game.DungeonCtl = Game.Knit.GetController("DungeonController")
+		Game.UICtl = Game.Knit.GetController("UIController")
+		Game.Dungeon = Game.Knit.GetService("DungeonService")
+		Game.Battle = Game.Knit.GetService("BattleService")
+		Game.Trait = Game.Knit.GetService("TraitService")
+		Game.Social = Game.Knit.GetService("SocialService")
+		Game.Items = Game.Knit.GetService("ItemsService")
+	end)
+
+	if ok then
+		Game.Services = {
+			DungeonService = Game.Dungeon,
+			BattleService = Game.Battle,
+			TraitService = Game.Trait,
+			SocialService = Game.Social,
+			ItemsService = Game.Items,
+		}
+		pcall(function()
+			Game.Services.EggService = Game.Knit.GetService("EggService")
+		end)
+		pcall(function()
+			Game.Profile = Game.Data.Data[LP]
+		end)
+		Game.Worlds = loadList("Worlds")
+		Game.EnemyData = loadList("Enemies")
+		Game.EggData = loadList("Eggs")
+		local okTrait, traits = pcall(function()
+			return require(ReplicatedStorage.Shared.List.Items.Traits)
+		end)
+		if okTrait and type(traits) == "table" then
+			Game.TraitList = traits
+			Game.TraitData = traits.list or {}
+		end
+		Game.Ready = true
+	end
+
+	return ok, err
+end
+
+local gameOk, gameErr = initGame()
+if not gameOk then
+	Library:Notify({
+		Title = "Game bind failed",
+		Description = tostring(gameErr),
+		Time = 6,
+	})
+end
+
+-- ============================================================
+-- HELPERS
+-- ============================================================
+
+local function profileGet(key)
+	if Game.Profile then
+		local ok, value = pcall(function()
+			return Game.Profile:Get(key)
+		end)
+		if ok then
+			return value
+		end
+	end
+	return nil
+end
+
+local function profileItems()
+	local items = profileGet("Items")
+	if type(items) == "table" then
+		return items
+	end
+	return {}
+end
+
+local function currentWorld()
+	local world = profileGet("World")
+	if type(world) == "string" and world ~= "" then
+		return world
+	end
+	return "Pirate Town"
+end
+
+local function yen()
+	local ls = LP:FindFirstChild("leaderstats")
+	local y = ls and ls:FindFirstChild("Yen")
+	if y then
+		return y.Value
+	end
+	local value = profileGet("Yen")
+	return type(value) == "number" and value or 0
+end
+
+local function fmt(n)
+	if type(n) ~= "number" then
+		return tostring(n)
+	end
+	if n >= 1e9 then
+		return string.format("%.2fB", n / 1e9)
+	elseif n >= 1e6 then
+		return string.format("%.2fM", n / 1e6)
+	elseif n >= 1e3 then
+		return string.format("%.2fK", n / 1e3)
+	end
+	return tostring(math.floor(n))
+end
+
+local function fmtTime(seconds)
+	seconds = math.max(math.floor(tonumber(seconds) or 0), 0)
+	local h = math.floor(seconds / 3600)
+	local m = math.floor((seconds % 3600) / 60)
+	local s = seconds % 60
+	if h > 0 then
+		return string.format("%dh %02dm", h, m)
+	elseif m > 0 then
+		return string.format("%dm %02ds", m, s)
+	end
+	return string.format("%ds", s)
+end
+
+local function notify(title, text, time)
+	Library:Notify({
+		Title = title,
+		Description = tostring(text),
+		Time = time or 4,
+	})
+end
+
+-- Status labels rebuild every row on each SetItems call, and the loops below
+-- run twice a second. Without a guard an unchanged list would tear down and
+-- recreate the same rows forever. The signature makes SetItems fire only when
+-- the content actually moved; live countdowns are handled inside the label
+-- itself (one second heartbeat), so skipping the rebuild does not freeze it.
+local labelSignatures = {}
+
+local function setLabelItems(label, key, items)
+	if not label then
+		return
+	end
+	local parts = {}
+	for i, item in ipairs(items) do
+		parts[i] = table.concat({
+			tostring(item.Text or ""),
+			tostring(item.Suffix or ""),
+			tostring(item.Status or ""),
+			tostring(item.Time or ""),
+		}, "\1")
+	end
+	local signature = table.concat(parts, "\2")
+	if labelSignatures[key] == signature then
+		return
+	end
+	labelSignatures[key] = signature
+	label:SetItems(items)
+end
+
+local uiCache = {}
+
+local function uiModule(name)
+	if uiCache[name] then
+		return uiCache[name]
+	end
+	if not Game.UICtl then
+		return nil
+	end
+	local ok, promise = pcall(function()
+		return Game.UICtl:Get(name)
+	end)
+	if not ok then
+		return nil
+	end
+	local ok2, module = pcall(function()
+		return promise:expect()
+	end)
+	if ok2 and module then
+		uiCache[name] = module
+		return module
+	end
+	return nil
+end
+
+-- Knit service proxies return a Promise; expect() yields until the server answers.
+local function callService(serviceName, method, ...)
+	local svc = Game.Services[serviceName]
+	if not svc then
+		return false, "service not bound: " .. serviceName
+	end
+	local fn = svc[method]
+	if type(fn) ~= "function" then
+		return false, "method not found: " .. serviceName .. "." .. method
+	end
+	local ok, promise = pcall(function(...)
+		return fn(svc, ...)
+	end, ...)
+	if not ok then
+		return false, tostring(promise)
+	end
+	if type(promise) == "table" and type(promise.expect) == "function" then
+		local ok2, result = pcall(function()
+			return promise:expect()
+		end)
+		if not ok2 then
+			return false, tostring(result)
+		end
+		return true, result
+	end
+	return true, promise
+end
+
+local function joinDungeon(mode)
+	local fired = false
+	local errors = {}
+	-- The server listens on the shared RemoteEvent with { { "b", mode } }.
+	local re = ReplicatedStorage:FindFirstChild("RemoteEvent")
+	if re then
+		local ok, err = pcall(function()
+			re:FireServer({ { "b", mode } })
+		end)
+		if ok then
+			fired = true
+		else
+			errors[#errors + 1] = tostring(err)
+		end
+	end
+	-- Fallback: the same bridge the dungeon lobby prompt uses.
+	local ctl = Game.DungeonCtl
+	if not fired and ctl and ctl.Remotes and ctl.Remotes.JoinDungeon then
+		local ok, err = pcall(function()
+			ctl.Remotes.JoinDungeon:Fire(mode)
+		end)
+		if ok then
+			fired = true
+		else
+			errors[#errors + 1] = tostring(err)
+		end
+	end
+	if fired then
+		task.delay(3, function()
+			if LP:GetAttribute("InDungeon") then
+				return
+			end
+			local ctl = Game.DungeonCtl
+			if ctl and ctl.Remotes and ctl.Remotes.JoinDungeon then
+				pcall(function()
+					ctl.Remotes.JoinDungeon:Fire(mode)
+				end)
+			end
+		end)
+		return true
+	end
+	return false, #errors > 0 and table.concat(errors, " | ") or "join remote missing"
+end
+
+local function joinBattle()
+	local prompt = uiModule("BattlePrompt")
+	if not prompt or not prompt.Remotes or not prompt.Remotes.JoinBattle then
+		return false, "JoinBattle remote missing"
+	end
+	local ok, err = pcall(function()
+		prompt.Remotes.JoinBattle:Fire()
+	end)
+	return ok, err
+end
+
+local function claimDailyTicket()
+	local inv = uiModule("Inventory")
+	if not inv or not inv.Remotes or not inv.Remotes.ClaimDailyTicket then
+		return false, "ClaimDailyTicket remote missing"
+	end
+	local ok, err = pcall(function()
+		inv.Remotes.ClaimDailyTicket:Fire()
+	end)
+	return ok, err
+end
+
+local function rootPart()
+	local char = LP.Character
+	return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+local function humanoid()
+	local char = LP.Character
+	return char and char:FindFirstChildOfClass("Humanoid")
+end
+
+-- Places the character beside a part instead of inside it. The horizontal
+-- direction is kept from the current position so the camera does not flip,
+-- and a flat fallback handles the case where both positions are identical.
+local function teleportNextTo(part, offset)
+	local root = rootPart()
+	if not root or not part then
+		return false
+	end
+	local target = part.Position
+	local delta = root.Position - target
+	delta = Vector3.new(delta.X, 0, delta.Z)
+	if delta.Magnitude < 0.1 then
+		delta = Vector3.new(1, 0, 0)
+	end
+	local goal = target + delta.Unit * offset + Vector3.new(0, 3, 0)
+	root.CFrame = CFrame.new(goal)
+	return true
+end
+
+-- ============================================================
+-- WORLD / ENEMY DATA
+-- ============================================================
+
+local worldOrder = {}
+local worldNames = {}
+
+for _, w in pairs(Game.Worlds) do
+	if type(w) == "table" and w.Name then
+		worldOrder[#worldOrder + 1] = w
+	end
+end
+
+table.sort(worldOrder, function(a, b)
+	local ai = a.Index or math.huge
+	local bi = b.Index or math.huge
+	if ai ~= bi then
+		return ai < bi
+	end
+	return tostring(a.Name) < tostring(b.Name)
+end)
+
+for _, w in ipairs(worldOrder) do
+	worldNames[#worldNames + 1] = w.Name
+end
+
+if #worldNames == 0 then
+	worldNames = {
+		"Pirate Town",
+		"Alien Planet",
+		"Grass Village",
+		"Land of Demons",
+		"Endless Domain",
+		"Hero City",
+		"Ant Hideout",
+		"Magic Town",
+	}
+end
+
+local function enemiesOfWorld(worldName)
+	local out = {}
+	local folder = ReplicatedStorage:FindFirstChild("Enemies")
+	folder = folder and folder:FindFirstChild(worldName)
+	if folder then
+		for _, e in ipairs(folder:GetChildren()) do
+			out[#out + 1] = e.Name
+		end
+	end
+	if #out == 0 then
+		for name, data in pairs(Game.EnemyData) do
+			if type(data) == "table" and data.World == worldName then
+				out[#out + 1] = name
+			end
+		end
+	end
+	table.sort(out)
+	return out
+end
+
+local function enemyLabel(name)
+	local data = Game.EnemyData[name]
+	if type(data) == "table" then
+		return data.DisplayName or data.Name or name
+	end
+	return name
+end
+
+local function enemyChoiceLabel(name)
+	if name == "__all" then
+		return "All enemies"
+	end
+	return enemyLabel(name)
+end
+
+-- The dropdown hands dictionary values to pairs(), so a dict comes out
+-- shuffled. Arrays keep their order, and the list is sorted by the label the
+-- player actually reads, not by the internal id.
+local function enemyChoices(worldName)
+	local names = enemiesOfWorld(worldName)
+	table.sort(names, function(a, b)
+		local al = enemyChoiceLabel(a):lower()
+		local bl = enemyChoiceLabel(b):lower()
+		if al ~= bl then
+			return al < bl
+		end
+		return a < b
+	end)
+	return names
+end
+
+local function selectedWorld()
+	local value = Options.WorldSelect and Options.WorldSelect.Value
+	if type(value) == "string" and value ~= "" then
+		return value
+	end
+	return currentWorld()
+end
+
+local function enemySelected(enemyName)
+	-- Inside a run every enemy in the room is a valid target, regardless of
+	-- the world filter used for open-world farming.
+	if LP:GetAttribute("InDungeon") or LP:GetAttribute("InBattle") then
+		return true
+	end
+	local value = Options.EnemySelect and Options.EnemySelect.Value
+	if type(value) == "table" then
+		if value.__all then
+			return true
+		end
+		return value[enemyName] == true
+	elseif type(value) == "string" then
+		return value == "__all" or value == enemyName
+	end
+	return true
+end
+
+-- ============================================================
+-- AUTO FARM
+-- ============================================================
+--
+-- The click remote is a toggle per enemy: firing it again while your
+-- warriors are already assigned to that enemy clears the assignment
+-- server-side, the warrior sees Enemy = nil, sets Returning = true and
+-- walks back. Firing 25 times a second is what produced the
+-- attack/retreat loop. The farm now fires once per target, only when
+-- none of your warriors is assigned to it, and never re-fires a target
+-- that is already engaged.
+
+local Farm = {
+	Entry = nil,
+	EngagedModel = nil,
+	FiredModel = nil,
+	Kills = 0,
+	LastFire = 0,
+	Retries = 0,
+	Blacklist = {},
+	State = "Idle",
+	Assigned = 0,
+	Shielded = false,
+	TpModel = nil,
+	LastTeleport = 0,
+}
+
+local function assignedCount(modelName)
+	if not Game.Warrior or not modelName then
+		return 0
+	end
+	local ok, map = pcall(function()
+		return Game.Warrior:GetWarriors(LP)
+	end)
+	if not ok or type(map) ~= "table" then
+		return 0
+	end
+	local count = 0
+	for _, warrior in pairs(map) do
+		local data = warrior.Data
+		if data and data.Enemy == modelName then
+			count = count + 1
+		end
+	end
+	return count
+end
+
+local function finiteNumber(n)
+	return type(n) == "number" and n == n and n ~= math.huge and n ~= -math.huge
+end
+
+-- Battle state: the boss entry carries Name/MaxHealth/Invincible and is the
+-- only reliable way to tell the boss part from its minions, since both share
+-- the same Enemy attribute. Cached for half a second because the farm loop
+-- polls it several times a second.
+local BattleCache = { at = 0, info = { active = false } }
+
+local function battleInfo()
+	local now = os.clock()
+	if now - BattleCache.at < 0.5 then
+		return BattleCache.info
+	end
+	BattleCache.at = now
+
+	local info = { active = LP:GetAttribute("InBattle") == true }
+	local ok, details = pcall(function()
+		return Game.Battle and Game.Battle.BattleDetails:Get()
+	end)
+	if ok and type(details) == "table" then
+		local boss = type(details.Boss) == "table" and details.Boss or nil
+		if boss and type(boss.Name) == "string" and boss.Name ~= "" and (tonumber(boss.Health) or 0) > 0 then
+			info.active = true
+			info.bossName = boss.Name
+			info.bossMax = tonumber(boss.MaxHealth) or 0
+			info.shielded = boss.Invincible == true
+		end
+	end
+
+	BattleCache.info = info
+	return info
+end
+
+local function collectEnemies()
+	local list = {}
+	local root = rootPart()
+	local folder = workspace:FindFirstChild("Enemies")
+	if not folder then
+		return list
+	end
+
+	local battle = battleInfo()
+
+	for _, part in ipairs(folder:GetChildren()) do
+		local enemyName = part:GetAttribute("Enemy")
+		local hp = part:GetAttribute("Health")
+		local maxHp = part:GetAttribute("MaxHealth")
+		-- The practice dummy carries an infinite health bar and never dies;
+		-- leaving it in the pool parks the farm on a target it cannot finish.
+		local killable = finiteNumber(hp) and finiteNumber(maxHp or hp) and maxHp ~= 0
+		if enemyName and killable and hp > 0 and not part:GetAttribute("Dead") and enemySelected(enemyName) then
+			local pos = part.Position
+			local isBoss = false
+			if battle.active and enemyName == battle.bossName then
+				if (battle.bossMax or 0) > 0 and type(maxHp) == "number" then
+					isBoss = math.abs(maxHp - battle.bossMax) <= 1
+				else
+					isBoss = part:GetAttribute("Invincible") == true
+				end
+			end
+			list[#list + 1] = {
+				part = part,
+				model = part.Name,
+				enemy = enemyName,
+				hp = hp,
+				maxHp = maxHp or hp,
+				warriors = part:GetAttribute("Warriors") or 0,
+				invincible = part:GetAttribute("Invincible") == true,
+				isBoss = isBoss,
+				dist = root and (pos - root.Position).Magnitude or 0,
+			}
+		end
+	end
+
+	return list
+end
+
+-- The enemy folder is shared by the open world, the dungeon arena and the
+-- battle. World enemies stay in it at their map coordinates while the
+-- character is somewhere else, so a run must never draw from that pool: the
+-- farm would teleport thousands of studs out of the run.
+local DUNGEON_ARENA_RADIUS = 2000
+local BATTLE_NEAR_RADIUS = 900
+
+local function dungeonBasePos()
+	local components = workspace:FindFirstChild("Components")
+	local base = components and components:FindFirstChild("DungeonBase")
+	if base and base:IsA("BasePart") then
+		return base.Position
+	end
+	return nil
+end
+
+local function inDungeonArena(part)
+	if not part or not part.Parent then
+		return false
+	end
+	local center = dungeonBasePos()
+	if center then
+		return (part.Position - center).Magnitude <= DUNGEON_ARENA_RADIUS
+	end
+	local root = rootPart()
+	return root ~= nil and (part.Position - root.Position).Magnitude <= 1200
+end
+
+local function runPool(list)
+	if LP:GetAttribute("InDungeon") then
+		local only = {}
+		for _, entry in ipairs(list) do
+			if inDungeonArena(entry.part) then
+				only[#only + 1] = entry
+			end
+		end
+		return only
+	end
+
+	local battle = battleInfo()
+	if not battle.active then
+		return list
+	end
+
+	-- Battle enemies share the boss name. If none match, fall back to what is
+	-- close to the character instead of the whole map.
+	if battle.bossName then
+		local named = {}
+		for _, entry in ipairs(list) do
+			if entry.enemy == battle.bossName then
+				named[#named + 1] = entry
+			end
+		end
+		if #named > 0 then
+			return named
+		end
+	end
+
+	local root = rootPart()
+	local near = {}
+	for _, entry in ipairs(list) do
+		if root and (entry.part.Position - root.Position).Magnitude <= BATTLE_NEAR_RADIUS then
+			near[#near + 1] = entry
+		end
+	end
+	return near
+end
+
+local function sortTargets(list, mode)
+	table.sort(list, function(a, b)
+		if mode == "Lowest HP" then
+			return a.hp < b.hp
+		elseif mode == "Highest HP" then
+			return a.hp > b.hp
+		elseif mode == "Boss first" then
+			return a.maxHp > b.maxHp
+		elseif mode == "Engaged first" then
+			local aw = a.warriors > 0 and 1 or 0
+			local bw = b.warriors > 0 and 1 or 0
+			if aw ~= bw then
+				return aw > bw
+			end
+			return a.dist < b.dist
+		end
+		return a.dist < b.dist
+	end)
+end
+
+local function sortBattle(list)
+	-- The shield flag lives on the boss entry and on the boss part. The part is
+	-- authoritative once it exists, because the details snapshot can lag a
+	-- fraction behind the shield dropping.
+	local shielded = false
+	local seen = false
+	for _, entry in ipairs(list) do
+		if entry.isBoss and entry.part then
+			local flag = entry.part:GetAttribute("Invincible")
+			if flag ~= nil then
+				shielded = flag == true
+				seen = true
+			end
+		end
+	end
+	if not seen then
+		local info = battleInfo()
+		shielded = info.shielded == true
+	end
+
+	table.sort(list, function(a, b)
+		local ar, br
+		if shielded then
+			-- Shield up: small enemies are the only way to drop it.
+			ar = a.isBoss and 3 or (a.invincible and 2 or 1)
+			br = b.isBoss and 3 or (b.invincible and 2 or 1)
+		else
+			-- Shield down: the boss takes priority over the leftovers.
+			ar = a.isBoss and 1 or 2
+			br = b.isBoss and 1 or 2
+		end
+		if ar ~= br then
+			return ar < br
+		end
+		return a.dist < b.dist
+	end)
+
+	return shielded
+end
+
+local function pickTarget()
+	local list = runPool(collectEnemies())
+	if #list == 0 then
+		return nil
+	end
+	local battle = battleInfo()
+	if battle.active then
+		Farm.Shielded = sortBattle(list)
+	else
+		Farm.Shielded = false
+		local mode = Options.Priority and Options.Priority.Value or "Engaged first"
+		sortTargets(list, mode)
+	end
+	local now = os.clock()
+	for _, entry in ipairs(list) do
+		local blockedUntil = Farm.Blacklist[entry.model]
+		if not blockedUntil or blockedUntil <= now then
+			return entry
+		end
+	end
+	return nil
+end
+
+Farm.DebugPick = pickTarget
+Farm.DebugBattle = battleInfo
+
+-- True when the boss or one of its minions is currently alive in the folder.
+-- Used to drop a stale open-world target the moment a battle starts.
+local function hasBattleEnemies(bossName)
+	local folder = workspace:FindFirstChild("Enemies")
+	if not folder then
+		return false
+	end
+	for _, part in ipairs(folder:GetChildren()) do
+		if part:GetAttribute("Enemy") == bossName
+			and not part:GetAttribute("Dead")
+			and (part:GetAttribute("Health") or 0) > 0 then
+			return true
+		end
+	end
+	return false
+end
+
+local function targetValid(entry)
+	local part = entry.part
+	if not part or not part.Parent then
+		return false
+	end
+	if part:GetAttribute("Dead") then
+		return false
+	end
+	if (part:GetAttribute("Health") or 0) <= 0 then
+		return false
+	end
+	if not enemySelected(entry.enemy) then
+		return false
+	end
+	-- A target that belongs to the open world is dropped as soon as the
+	-- character is inside a run; otherwise the farm keeps hitting a mob that
+	-- is not even in the same arena.
+	if LP:GetAttribute("InDungeon") then
+		return inDungeonArena(part)
+	end
+	local battle = battleInfo()
+	if battle.active and battle.bossName and entry.enemy ~= battle.bossName then
+		return not hasBattleEnemies(battle.bossName)
+	end
+	return true
+end
+
+local function fireAt(modelName)
+	if not Game.Enemy or not Game.Enemy.Remotes or not Game.Enemy.Remotes.AttackEnemy then
+		return false, "AttackEnemy remote missing"
+	end
+	local ok, err = pcall(function()
+		Game.Enemy.Remotes.AttackEnemy:Fire(modelName, false)
+	end)
+	return ok, err
+end
+
+local function farmLoop()
+	while not Library.Unloaded do
+		if Toggles.AutoFarm and Toggles.AutoFarm.Value and Game.Ready then
+			-- Count the kill only when the enemy we last engaged is gone.
+			if Farm.EngagedModel then
+				local folder = workspace:FindFirstChild("Enemies")
+				local part = folder and folder:FindFirstChild(Farm.EngagedModel)
+				if not part or part:GetAttribute("Dead") or (part:GetAttribute("Health") or 0) <= 0 then
+					Farm.Kills = Farm.Kills + 1
+					Farm.EngagedModel = nil
+				end
+			end
+
+			local entry = Farm.Entry
+			if entry and not targetValid(entry) then
+				Farm.Entry = nil
+				Farm.TpModel = nil
+				entry = nil
+			end
+
+			if not entry then
+				entry = pickTarget()
+				Farm.Entry = entry
+				Farm.Retries = 0
+				Farm.LastFire = 0
+			end
+
+			if entry then
+				-- The entry table is a snapshot from pick time; refresh HP so the
+				-- status grid shows the live bar instead of the value it spawned with.
+				local hpNow = entry.part:GetAttribute("Health")
+				local maxNow = entry.part:GetAttribute("MaxHealth")
+				if type(hpNow) == "number" then
+					entry.hp = hpNow
+				end
+				if type(maxNow) == "number" and maxNow > 0 then
+					entry.maxHp = maxNow
+				end
+				-- Teleport to mobs: fire only on target change or when the mob
+				-- walked far enough away. Re-setting the CFrame every tick
+				-- would pin the character in place and fight the walk animation.
+				if Toggles.FarmTeleport and Toggles.FarmTeleport.Value then
+					local root = rootPart()
+					local offset = Options.FarmTpOffset and Options.FarmTpOffset.Value or 6
+					if root then
+						local dist = (entry.part.Position - root.Position).Magnitude
+						if Farm.TpModel ~= entry.model or dist > math.max(offset * 3, 45) then
+							if os.clock() - Farm.LastTeleport >= 0.4 then
+								Farm.LastTeleport = os.clock()
+								teleportNextTo(entry.part, offset)
+								Farm.TpModel = entry.model
+							end
+						end
+					end
+				end
+				-- Two sources: the local replica (lags a beat) and the enemy's own
+				-- Warriors attribute, which counts every player's warriors. The
+				-- gate is the local count only, so an enemy already engaged by
+				-- someone else is still joinable. Firing again at an enemy that
+				-- already holds this account's warriors would clear the
+				-- assignment, so a fired model gets a grace window long enough
+				-- for the replica to catch up.
+				local localAssigned = assignedCount(entry.model)
+				Farm.Assigned = localAssigned
+				if localAssigned > 0 then
+					Farm.State = "Fighting"
+				else
+					Farm.State = "Sending"
+					local delay = Options.ReassignDelay and Options.ReassignDelay.Value or 1
+					local wait = (Farm.FiredModel == entry.model) and math.max(delay, 5) or delay
+					if os.clock() - Farm.LastFire >= wait then
+						if Farm.Retries >= 3 then
+							Farm.Blacklist[entry.model] = os.clock() + 8
+							Farm.Entry = nil
+							Farm.State = "Unreachable"
+						else
+							local ok = fireAt(entry.model)
+							Farm.Retries = Farm.Retries + 1
+							Farm.LastFire = os.clock()
+							Farm.FiredModel = entry.model
+							Farm.EngagedModel = entry.model
+							if not ok then
+								Farm.State = "Fire failed"
+							end
+						end
+					end
+				end
+			else
+				Farm.State = "No target"
+				Farm.Assigned = 0
+				Farm.TpModel = nil
+			end
+
+			task.wait(0.15)
+		else
+			Farm.State = "Idle"
+			Farm.Assigned = 0
+			task.wait(0.2)
+		end
+	end
+end
+
+-- The click remote is ReplicatedStorage.RemoteEvent, fired with one table
+-- argument. Each fire is one hit on whatever the client currently has
+-- selected; the loop only paces it.
+local Clicker = {
+	Clicks = 0,
+	Remote = nil,
+}
+
+local function clickerRemote()
+	if Clicker.Remote and Clicker.Remote.Parent then
+		return Clicker.Remote
+	end
+	Clicker.Remote = ReplicatedStorage:FindFirstChild("RemoteEvent")
+	return Clicker.Remote
+end
+
+local function fireClick()
+	local remote = clickerRemote()
+	if not remote or not remote:IsA("RemoteEvent") then
+		return false
+	end
+	return (pcall(function()
+		remote:FireServer({ { "0" } })
+	end))
+end
+
+local function autoClickLoop()
+	while not Library.Unloaded do
+		local on = Toggles.AutoClicker and Toggles.AutoClicker.Value
+		if on and Game.Ready then
+			local cps = tonumber(Options.ClickCPS and Options.ClickCPS.Value) or 10
+			cps = math.clamp(cps, 1, 50)
+			if fireClick() then
+				Clicker.Clicks = Clicker.Clicks + 1
+			end
+			task.wait(1 / cps)
+		else
+			task.wait(0.15)
+		end
+	end
+end
+
+-- Drops land in workspace.Drops as parts named after their hash. The client
+-- controller only collects what its magnet touches, so the loop teleports to
+-- the nearest drop and fires CollectDrop for everything around it.
+local DropState = {
+	Collected = 0,
+	Remote = nil,
+	LastFire = {},
+	LastTeleport = 0,
+}
+
+local function dropsFolder()
+	return workspace:FindFirstChild("Drops")
+end
+
+local function collectRemote()
+	if DropState.Remote then
+		return DropState.Remote
+	end
+	local ok, controller = pcall(function()
+		return Game.Knit.GetController("DropController")
+	end)
+	if ok and controller and controller.Remotes then
+		DropState.Remote = controller.Remotes.CollectDrop
+	end
+	return DropState.Remote
+end
+
+local function fireCollect(hash)
+	local remote = collectRemote()
+	if not remote then
+		return false
+	end
+	return (pcall(function()
+		remote:Fire(hash)
+	end))
+end
+
+local function autoCollectLoop()
+	while not Library.Unloaded do
+		local on = Toggles.AutoCollect and Toggles.AutoCollect.Value
+		if on and Game.Ready then
+			local folder = dropsFolder()
+			local root = rootPart()
+			local inDungeon = LP:GetAttribute("InDungeon")
+			local battle = battleInfo()
+			local function collectible(part)
+				if inDungeon then
+					return inDungeonArena(part)
+				end
+				if battle.active then
+					return root ~= nil and (part.Position - root.Position).Magnitude <= BATTLE_NEAR_RADIUS
+				end
+				return true
+			end
+			if folder and root then
+				local nearest, nearestDist
+				for _, part in ipairs(folder:GetChildren()) do
+					if collectible(part) then
+						local dist = (part.Position - root.Position).Magnitude
+						if not nearestDist or dist < nearestDist then
+							nearest = part
+							nearestDist = dist
+						end
+					end
+				end
+
+				if nearest and nearestDist > 12 and Toggles.CollectTeleport and Toggles.CollectTeleport.Value then
+					if os.clock() - DropState.LastTeleport > 0.25 then
+						DropState.LastTeleport = os.clock()
+						root.CFrame = CFrame.new(nearest.Position + Vector3.new(0, 3, 0))
+					end
+				elseif nearest then
+					local now = os.clock()
+					local tracked = 0
+					for _ in pairs(DropState.LastFire) do
+						tracked = tracked + 1
+					end
+					if tracked > 200 then
+						DropState.LastFire = {}
+					end
+					for _, part in ipairs(folder:GetChildren()) do
+						local hash = part.Name
+						local blocked = DropState.LastFire[hash]
+						if collectible(part) and (part.Position - root.Position).Magnitude <= 14 and (not blocked or blocked <= now) then
+							if fireCollect(hash) then
+								DropState.LastFire[hash] = now + 2
+								DropState.Collected = DropState.Collected + 1
+							end
+						end
+					end
+				end
+			end
+			task.wait(0.3)
+		else
+			task.wait(0.4)
+		end
+	end
+end
+
+local function worldLoop()
+	while not Library.Unloaded do
+		if Toggles.AutoWorld and Toggles.AutoWorld.Value and Game.Ready then
+			local inDungeon = LP:GetAttribute("InDungeon")
+			local inLobby = LP:GetAttribute("DungeonLobby")
+			local want = selectedWorld()
+			if not inDungeon and not inLobby and want and want ~= currentWorld() then
+				pcall(function()
+					Game.World:Teleport(want)
+				end)
+				task.wait(3)
+			end
+		end
+		task.wait(0.5)
+	end
+end
+
+local function farmStatusLoop()
+	while not Library.Unloaded do
+		if Library.Labels and Library.Labels.FarmStats then
+			local grid = Library.Labels.FarmStats
+			if Farm.Entry and targetValid(Farm.Entry) then
+				grid:SetValue("Target", enemyLabel(Farm.Entry.enemy) .. " (" .. fmt(Farm.Entry.hp) .. ")")
+				grid:SetValue("HP", string.format("%.1f%%", (Farm.Entry.hp / math.max(Farm.Entry.maxHp, 1)) * 100))
+			else
+				grid:SetValue("Target", "-")
+				grid:SetValue("HP", "-")
+			end
+			grid:SetValue("State", Farm.State)
+			grid:SetValue("Assigned", tostring(Farm.Assigned))
+			grid:SetValue("Kills", tostring(Farm.Kills))
+			grid:SetValue("Yen", fmt(yen()))
+		end
+		if Library.Labels and Library.Labels.ClickerStats then
+			local grid = Library.Labels.ClickerStats
+			grid:SetValue("Clicks", tostring(Clicker.Clicks))
+			grid:SetValue("CPS", tostring(Options.ClickCPS and Options.ClickCPS.Value or 0))
+		end
+		if Library.Labels and Library.Labels.DropStats then
+			local grid = Library.Labels.DropStats
+			local folder = dropsFolder()
+			grid:SetValue("Collected", tostring(DropState.Collected))
+			grid:SetValue("On Ground", tostring(folder and #folder:GetChildren() or 0))
+		end
+		task.wait(0.35)
+	end
+end
+
+-- ============================================================
+-- DUNGEON / BATTLE
+-- ============================================================
+
+local DungeonState = {
+	LastJoinOpen = {},
+	LastLever = 0,
+	LastWalk = 0,
+	LastDoorTp = 0,
+	LastBattleJoin = 0,
+	LastLeave = 0,
+	LastLeaveNotice = 0,
+	ReturnWorld = nil,
+}
+
+local function dungeonLobby()
+	local components = workspace:FindFirstChild("Components")
+	return components and components:FindFirstChild("DungeonLobby")
+end
+
+-- The server marks the lobby on the character, not on the player. A CFrame
+-- teleport out of the lobby leaves the flag behind, so the door positions
+-- are also checked before trusting it.
+local function inDungeonLobby()
+	local char = LP.Character
+	local flagged = (char and char:GetAttribute("DungeonLobby")) or LP:GetAttribute("DungeonLobby") == true
+	if not flagged then
+		return false
+	end
+	local root = rootPart()
+	local lobby = dungeonLobby()
+	local modes = lobby and lobby:FindFirstChild("Gamemodes")
+	if not root or not modes then
+		return true
+	end
+	local best = math.huge
+	for _, mode in ipairs(modes:GetChildren()) do
+		local join = mode:FindFirstChild("Join")
+		if join and join:IsA("BasePart") then
+			local dist = (join.Position - root.Position).Magnitude
+			if dist < best then
+				best = dist
+			end
+		end
+	end
+	return best <= 400
+end
+
+DungeonState.InLobby = inDungeonLobby
+
+local function dungeonModes()
+	local out = {}
+	local lobby = dungeonLobby()
+	local folder = lobby and lobby:FindFirstChild("Gamemodes")
+	if folder then
+		for _, model in ipairs(folder:GetChildren()) do
+			if model:IsA("Model") then
+				out[#out + 1] = {
+					name = model.Name,
+					display = model:GetAttribute("DisplayName") or model.Name,
+					opened = model:GetAttribute("Opened") == true,
+				}
+			end
+		end
+	end
+	if #out == 0 then
+		out = {
+			{ name = "Easy", display = "Beginner", opened = false },
+			{ name = "Insane", display = "Insane", opened = false },
+		}
+	end
+	table.sort(out, function(a, b)
+		return a.name < b.name
+	end)
+	return out
+end
+
+-- The dungeon dropdown is multi select: the value is a set of
+-- { mode = true }. Old configs may still hold a plain string, so both
+-- shapes are read and the result is ordered by the game's mode list.
+local function selectedDungeonModes()
+	local value = Options.DungeonMode and Options.DungeonMode.Value
+	local valid = {}
+	for _, mode in ipairs(dungeonModes()) do
+		valid[mode.name] = true
+	end
+	local out = {}
+	if type(value) == "table" then
+		for name, on in pairs(value) do
+			if on == true and valid[name] then
+				out[#out + 1] = name
+			end
+		end
+	elseif type(value) == "string" and valid[value] then
+		out[1] = value
+	end
+	table.sort(out)
+	return out
+end
+
+local function doorInfo()
+	local info = {}
+	if not Game.Dungeon then
+		return info, 60
+	end
+	local ok, timers = pcall(function()
+		return Game.Dungeon.DoorTimers:Get()
+	end)
+	if not ok or type(timers) ~= "table" then
+		timers = {}
+	end
+	local ok2, openTime = pcall(function()
+		return Game.Dungeon.DoorOpenTime:Get()
+	end)
+	openTime = ok2 and tonumber(openTime) or 60
+	local now = os.time()
+	for mode, openAt in pairs(timers) do
+		info[mode] = {
+			openAt = openAt,
+			remaining = openAt - now,
+			opened = now >= openAt and now <= openAt + openTime,
+		}
+	end
+	-- The mode model's Opened attribute is the live door state. The timer
+	-- table rolls to the next cycle as soon as the door opens, so it cannot
+	-- be the only source for the join window.
+	for _, mode in ipairs(dungeonModes()) do
+		local entry = info[mode.name]
+		if not entry then
+			entry = { openAt = now, remaining = 0, opened = false }
+			info[mode.name] = entry
+		end
+		if mode.opened then
+			entry.opened = true
+		end
+	end
+	return info, openTime
+end
+
+local function dungeonEnemyCount()
+	local count = 0
+	local folder = workspace:FindFirstChild("Enemies")
+	if folder then
+		for _, part in ipairs(folder:GetChildren()) do
+			if (part:GetAttribute("Health") or 0) > 0 and not part:GetAttribute("Dead") then
+				count = count + 1
+			end
+		end
+	end
+	return count
+end
+
+local function currentDungeon()
+	local id = LP:GetAttribute("InDungeon")
+	if not id then
+		return nil, nil
+	end
+	local folder = workspace:FindFirstChild("Dungeons")
+	return folder and folder:FindFirstChild(id), id
+end
+
+-- The defeat/victory card is PlayerGui.HUDs.Dungeon.Result. It stays on
+-- screen after the character is moved out, so it is cleared on the way out.
+local function hideDungeonResult()
+	local pg = LP:FindFirstChildOfClass("PlayerGui")
+	local huds = pg and pg:FindFirstChild("HUDs")
+	local dungeon = huds and huds:FindFirstChild("Dungeon")
+	local result = dungeon and dungeon:FindFirstChild("Result")
+	if result and result:IsA("GuiObject") then
+		result.Visible = false
+	end
+end
+
+local function dungeonResultVisible()
+	local pg = LP:FindFirstChildOfClass("PlayerGui")
+	local huds = pg and pg:FindFirstChild("HUDs")
+	local dungeon = huds and huds:FindFirstChild("Dungeon")
+	local result = dungeon and dungeon:FindFirstChild("Result")
+	return result ~= nil and result:IsA("GuiObject") and result.Visible == true
+end
+
+-- The client has no leave remote; the game moves the character out of a run
+-- through the same WorldController.Teleport call the teleport menu uses.
+-- Firing it with the profile world returns the character to that world and
+-- the server clears the dungeon attributes.
+local function leaveDungeon()
+	local world = DungeonState.ReturnWorld or currentWorld()
+	if not world then
+		return false, "World unknown"
+	end
+	local ok, err = pcall(function()
+		Game.World:Teleport(world)
+	end)
+	if ok then
+		task.spawn(function()
+			for _ = 1, 40 do
+				hideDungeonResult()
+				task.wait(0.25)
+			end
+		end)
+	end
+	return ok, ok and world or err
+end
+
+DungeonState.HideResult = hideDungeonResult
+DungeonState.Leave = leaveDungeon
+
+local function dungeonLoop()
+	while not Library.Unloaded do
+		if Game.Ready then
+			local info, openTime = doorInfo()
+			local modes = dungeonModes()
+
+			-- Door status
+			if Library.Labels and Library.Labels.DoorStatus then
+				local items = {}
+				for _, mode in ipairs(modes) do
+					local door = info[mode.name]
+					if door and (door.opened or (door.remaining <= 0 and door.remaining > -openTime)) then
+						items[#items + 1] = {
+							Text = mode.display,
+							Status = "OPEN",
+							StatusColor = Color3.fromRGB(80, 220, 120),
+						}
+					elseif door then
+						items[#items + 1] = {
+							Text = mode.display,
+							Time = door.openAt,
+							Status = "Open",
+						}
+					else
+						items[#items + 1] = { Text = mode.display, Status = "No timer" }
+					end
+				end
+				setLabelItems(Library.Labels.DoorStatus, "DoorStatus", items)
+			end
+
+			-- Auto join dungeon
+			if Toggles.AutoDungeonJoin and Toggles.AutoDungeonJoin.Value then
+				for _, mode in ipairs(selectedDungeonModes()) do
+					local door = info[mode]
+					if door and DungeonState.LastJoinOpen[mode] ~= door.openAt then
+						local open = door.opened or (door.remaining <= 0 and door.remaining > -openTime)
+						if open and not LP:GetAttribute("InDungeon") then
+							DungeonState.LastJoinOpen[mode] = door.openAt
+							task.spawn(function()
+								DungeonState.ReturnWorld = currentWorld()
+								if not inDungeonLobby() then
+									pcall(function()
+										Game.World:Teleport("Dungeon")
+									end)
+									local deadline = os.clock() + 15
+									while os.clock() < deadline and not inDungeonLobby() do
+										task.wait(0.3)
+									end
+									task.wait(0.8)
+								end
+								local ok, err = joinDungeon(mode)
+								notify("Dungeon", ok and ("Joining " .. mode) or tostring(err), 4)
+							end)
+							break
+						end
+					end
+				end
+			end
+
+			-- The result card belongs to the run; once the character is out it
+			-- has nothing to show and would sit on top of the world UI.
+			if not dungeonId and dungeonResultVisible() then
+				hideDungeonResult()
+			end
+
+			-- Dungeon run status + lever + walk
+			local dungeon, dungeonId = currentDungeon()
+			local room = dungeon and dungeon:GetAttribute("Room") or 0
+			if Library.Labels and Library.Labels.DungeonRun then
+				local items
+				if dungeonId then
+					items = {
+						{ Text = "Dungeon", Status = tostring(dungeonId) },
+						{ Text = "Room", Status = tostring(room) },
+						{ Text = "Enemies", Status = tostring(dungeonEnemyCount()) },
+						{ Text = "Intermission", Status = dungeon and tostring(dungeon:GetAttribute("Intermission")) or "-" },
+					}
+				else
+					items = { { Text = "Status", Status = "Not in a dungeon" } }
+				end
+				setLabelItems(Library.Labels.DungeonRun, "DungeonRun", items)
+			end
+
+			-- Auto leave: the room attribute counts up as rooms are cleared.
+			-- Teleport out once it reaches the slider value, then wait for the
+			-- server to clear InDungeon before the auto-join can fire again.
+			if dungeonId and Toggles.AutoLeaveDungeon and Toggles.AutoLeaveDungeon.Value then
+				local limit = Options.LeaveAtRoom and Options.LeaveAtRoom.Value or 10
+				local ended = dungeonResultVisible()
+				if (ended or (room > 0 and room >= limit)) and os.clock() - DungeonState.LastLeave > 8 then
+					DungeonState.LastLeave = os.clock()
+					local ok, world = leaveDungeon()
+					if DungeonState.LastLeaveNotice ~= room then
+						DungeonState.LastLeaveNotice = room
+						local reason = ended and "Run ended" or ("Room " .. room .. " reached")
+						notify("Dungeon", ok and (reason .. " - leaving to " .. world) or tostring(world), 4)
+					end
+				end
+			end
+
+			if dungeon and not dungeon:GetAttribute("Intermission") and room > 0 then
+				local roomModel = dungeon:FindFirstChild("Room" .. room)
+				if roomModel then
+					if Toggles.AutoLever and Toggles.AutoLever.Value then
+						local lever = roomModel:FindFirstChild("Lever", true)
+						local prompt = lever and lever:FindFirstChildWhichIsA("ProximityPrompt", true)
+						if prompt and prompt.Enabled and os.clock() - DungeonState.LastLever > 1.5 then
+							DungeonState.LastLever = os.clock()
+							if fireproximityprompt then
+								pcall(fireproximityprompt, prompt)
+							end
+						end
+					end
+					if Toggles.AutoWalk and Toggles.AutoWalk.Value then
+						local door = roomModel:FindFirstChild("Door")
+						local hum = humanoid()
+						if door and hum and os.clock() - DungeonState.LastWalk > 0.4 then
+							DungeonState.LastWalk = os.clock()
+							local position
+							if door:IsA("BasePart") then
+								position = door.Position
+							elseif door:IsA("Model") then
+								position = door:GetPivot().Position
+							end
+							if position then
+								hum:MoveTo(position)
+								local root = rootPart()
+								if root and hum.MoveDirection.Magnitude < 0.05 and (position - root.Position).Magnitude > 8 then
+									hum.Jump = true
+								end
+							end
+						end
+					end
+					if Toggles.AutoDoorTp and Toggles.AutoDoorTp.Value then
+						-- Only once the room is cleared. Firing during the fight
+						-- would pull the character off the enemies the farm is on.
+						local amount = roomModel:GetAttribute("RuntimeAmount")
+						local door = roomModel:FindFirstChild("Door")
+						if amount == 0 and door and os.clock() - DungeonState.LastDoorTp > 0.5 then
+							DungeonState.LastDoorTp = os.clock()
+							local position
+							if door:IsA("BasePart") then
+								position = door.Position
+							elseif door:IsA("Model") then
+								position = door:GetPivot().Position
+							end
+							local root = rootPart()
+							if position and root then
+								local flat = position - root.Position
+								flat = Vector3.new(flat.X, 0, flat.Z)
+								local dir = flat.Magnitude > 1 and flat.Unit or Vector3.new(0, 0, 0)
+								local target = position + dir * 8 + Vector3.new(0, 3, 0)
+								if (target - root.Position).Magnitude > 6 then
+									root.CFrame = CFrame.new(target)
+								end
+							end
+						end
+					end
+				end
+			end
+
+			-- Battle status
+			local details
+			if Game.Battle then
+				local ok, value = pcall(function()
+					return Game.Battle.BattleDetails:Get()
+				end)
+				if ok then
+					details = value
+				end
+			end
+			if Library.Labels and Library.Labels.BattleStatus and type(details) == "table" then
+				local boss = type(details.Boss) == "table" and details.Boss or {}
+				local shieldText = "-"
+				if boss.Name and boss.Name ~= "" then
+					shieldText = boss.Invincible and "Up - kill minions" or "Down"
+				end
+				setLabelItems(Library.Labels.BattleStatus, "BattleStatus", {
+					{ Text = "Boss", Status = (boss.Name and boss.Name ~= "") and boss.Name or "None" },
+					{ Text = "Boss HP", Status = fmt(boss.Health or 0) .. " / " .. fmt(boss.MaxHealth or 0) },
+					{ Text = "Shield", Status = shieldText },
+					{ Text = "Enemies", Status = tostring(details.Enemies or 0) },
+					{ Text = "Next battle", Time = details.NextSpawnAt, Status = "Now" },
+				})
+			end
+
+			-- Auto join battle
+			if Toggles.AutoBattleJoin and Toggles.AutoBattleJoin.Value and type(details) == "table" then
+				local remain = (details.NextSpawnAt or 0) - os.time()
+				if remain <= 3 and remain > -10 and os.clock() - DungeonState.LastBattleJoin > 30 and not LP:GetAttribute("InBattle") then
+					DungeonState.LastBattleJoin = os.clock()
+					local ok, err = joinBattle()
+					if not ok then
+						notify("Battle", tostring(err), 4)
+					end
+				end
+			end
+		end
+
+		task.wait(0.5)
+	end
+end
+
+-- ============================================================
+-- TRAITS
+-- ============================================================
+
+local TraitState = {
+	Rolls = 0,
+	Last = "-",
+	Rolling = false,
+	Labels = {},
+}
+
+local RARITY_RANK = {
+	Common = 1,
+	Uncommon = 2,
+	Rare = 3,
+	Epic = 4,
+	Legendary = 5,
+	Mythical = 6,
+	["???"] = 7,
+}
+
+local function traitWarriors()
+	local warriors = profileGet("Warriors")
+	if type(warriors) ~= "table" then
+		return {}
+	end
+	return warriors
+end
+
+local function traitColumnCount()
+	local count = 1
+	if Game.TraitList and type(Game.TraitList.GetColumnCount) == "function" then
+		local extra = profileGet("ExtraTraitColumns") or {}
+		local ok, value = pcall(function()
+			return Game.TraitList:GetColumnCount(extra)
+		end)
+		if ok and type(value) == "number" and value > 0 then
+			count = value
+		end
+	end
+	return count
+end
+
+local function traitWarriorDict()
+	local list = {}
+	for hash, warrior in pairs(traitWarriors()) do
+		local label = string.format(
+			"%s | Lv %s | %s",
+			tostring(warrior.Name or "?"),
+			tostring(warrior.Level or 1),
+			tostring(hash):sub(1, 6)
+		)
+		list[#list + 1] = { hash = hash, label = label }
+	end
+	table.sort(list, function(a, b)
+		return a.label:lower() < b.label:lower()
+	end)
+	local values = {}
+	local labels = {}
+	for _, entry in ipairs(list) do
+		values[#values + 1] = entry.hash
+		labels[entry.hash] = entry.label
+	end
+	return values, labels, list
+end
+
+local function inList(list, value)
+	for _, item in ipairs(list) do
+		if item == value then
+			return true
+		end
+	end
+	return false
+end
+
+local function traitColumnDict()
+	local values = {}
+	for i = 1, traitColumnCount() do
+		values[#values + 1] = tostring(i)
+	end
+	return values
+end
+
+local function traitSlots(hash)
+	local warrior = hash and traitWarriors()[hash]
+	local traits = warrior and warrior.Traits
+	if type(traits) ~= "table" then
+		traits = {}
+	end
+	return traits
+end
+
+local function rarityOf(traitName)
+	local data = Game.TraitData[traitName]
+	return data and data.Rarity or nil
+end
+
+local function shouldStop(traitName)
+	local useFilter = not Toggles.TraitStopOnFilter or Toggles.TraitStopOnFilter.Value
+	local filter = Options.TraitFilter and Options.TraitFilter.Value
+	if useFilter and type(filter) == "table" and filter[traitName] then
+		return true, "filter"
+	end
+	local threshold = Options.TraitRarity and Options.TraitRarity.Value
+	if threshold and threshold ~= "Off" then
+		local want = ({ ["Epic+"] = 4, ["Legendary+"] = 5, ["Mythical+"] = 6 })[threshold]
+		local rank = RARITY_RANK[rarityOf(traitName) or ""] or 0
+		if want and rank >= want then
+			return true, "rarity"
+		end
+	end
+	return false
+end
+
+local function rollTraitOnce()
+	if not Game.Ready then
+		return false, "game not bound"
+	end
+	local hash = Options.TraitWarrior and Options.TraitWarrior.Value
+	if type(hash) ~= "string" or hash == "" then
+		return false, "no warrior selected"
+	end
+	local column = tonumber(Options.TraitColumn and Options.TraitColumn.Value) or 1
+	local tokens = profileItems().TraitRerollToken
+	local amount = type(tokens) == "table" and tonumber(tokens.Amount) or 0
+	if amount <= 0 then
+		return false, "no trait reroll tokens"
+	end
+
+	local ok, result = callService("TraitService", "RollTrait", hash, "Token", column)
+	if not ok then
+		return false, tostring(result)
+	end
+	if type(result) == "table" then
+		result = result[1] or result.Name
+	end
+	if result == false or result == nil or type(result) ~= "string" then
+		return false, "roll rejected"
+	end
+
+	TraitState.Rolls = TraitState.Rolls + 1
+	TraitState.Last = result
+	task.wait(0.2)
+
+	local stop, reason = shouldStop(result)
+	return true, result, stop and reason or nil
+end
+
+local function refreshTraitColumns()
+	if not Options.TraitColumn then
+		return
+	end
+	local values = traitColumnDict()
+	Options.TraitColumn:SetValues(values)
+	local current = Options.TraitColumn.Value
+	if type(current) ~= "string" or not inList(values, current) then
+		Options.TraitColumn:SetValue("1")
+	end
+end
+
+local function refreshTraitWarriors()
+	if not Options.TraitWarrior then
+		return
+	end
+	local values, labels, list = traitWarriorDict()
+	if #values == 0 then
+		values = { "none" }
+		labels = { none = "No warriors found" }
+	end
+	TraitState.Labels = labels
+	Options.TraitWarrior:SetValues(values)
+	local current = Options.TraitWarrior.Value
+	if type(current) ~= "string" or not inList(values, current) then
+		Options.TraitWarrior:SetValue(values[1])
+	end
+	refreshTraitColumns()
+end
+
+local function updateTraitSlots()
+	if not Library.Labels or not Library.Labels.TraitSlots then
+		return
+	end
+	local hash = Options.TraitWarrior and Options.TraitWarrior.Value
+	local traits = traitSlots(hash)
+	local items = {}
+	for i = 1, traitColumnCount() do
+		local name = traits[i]
+		items[i] = {
+			Text = "Slot " .. i,
+			Status = name and (name .. (rarityOf(name) and (" (" .. rarityOf(name) .. ")") or "")) or "Empty",
+		}
+	end
+	if #items == 0 then
+		items[1] = { Text = "Slots", Status = "None" }
+	end
+	setLabelItems(Library.Labels.TraitSlots, "TraitSlots", items)
+end
+
+local function traitAutoLoop()
+	while not Library.Unloaded do
+		if Toggles.AutoTraitRoll and Toggles.AutoTraitRoll.Value then
+			if TraitState.Rolling then
+				task.wait(0.1)
+			else
+				TraitState.Rolling = true
+				local ok, result, stopReason = rollTraitOnce()
+				TraitState.Rolling = false
+				if not ok then
+					Toggles.AutoTraitRoll:SetValue(false)
+					notify("Traits", tostring(result), 5)
+				elseif stopReason then
+					Toggles.AutoTraitRoll:SetValue(false)
+					notify("Traits", string.format("Stopped on %s (%s)", tostring(result), stopReason), 6)
+				else
+					task.wait(Options.TraitDelay and Options.TraitDelay.Value or 0.8)
+				end
+			end
+		else
+			task.wait(0.2)
+		end
+	end
+end
+
+local function traitStatusLoop()
+	while not Library.Unloaded do
+		if Library.Labels and Library.Labels.TraitStats then
+			local grid = Library.Labels.TraitStats
+			local tokens = profileItems().TraitRerollToken
+			grid:SetValue("Tokens", fmt(type(tokens) == "table" and tonumber(tokens.Amount) or 0))
+			grid:SetValue("Rolls", tostring(TraitState.Rolls))
+			grid:SetValue("Last", TraitState.Last)
+			grid:SetValue("Columns", tostring(traitColumnCount()))
+		end
+		updateTraitSlots()
+		task.wait(1)
+	end
+end
+
+-- ============================================================
+-- CODES
+-- ============================================================
+
+local function fetchCodes()
+	local ok, result = callService("SocialService", "GetActiveCodes")
+	if not ok or type(result) ~= "table" then
+		return nil, tostring(result)
+	end
+	local codes = {}
+	for _, entry in pairs(result) do
+		if type(entry) == "table" and entry.Code then
+			codes[#codes + 1] = {
+				code = tostring(entry.Code),
+				rewards = tostring(entry.Rewards or ""),
+			}
+		end
+	end
+	table.sort(codes, function(a, b)
+		return a.code < b.code
+	end)
+	return codes
+end
+
+local function redeemResult(ok, result)
+	if not ok then
+		return false, tostring(result)
+	end
+	if type(result) == "table" then
+		if result.notInGroup then
+			return false, tostring(result.reason or "Join the Roblox group to redeem codes")
+		end
+		if result.reason and result.Success == false then
+			return false, tostring(result.reason)
+		end
+	end
+	return true, result
+end
+
+-- ============================================================
+-- FARM TAB
+-- ============================================================
+
+local FarmLeft = Tabs.Farm:AddGroupbox({
+	Side = "Left",
+	Name = "Target",
+	IconName = "crosshair",
+})
+
+local worldDict = table.clone(worldNames)
+
+FarmLeft:AddDropdown("WorldSelect", {
+	Values = worldDict,
+	Default = currentWorld(),
+	Multi = false,
+	Text = "Map",
+	Tooltip = "Map whose enemies are loaded into the enemy dropdown",
+	Searchable = true,
+	Callback = function()
+		local world = selectedWorld()
+		local dict = { "__all" }
+		for _, name in ipairs(enemyChoices(world)) do
+			dict[#dict + 1] = name
+		end
+		if Options.EnemySelect then
+			Options.EnemySelect:SetValues(dict)
+			Options.EnemySelect:SetValue({ __all = true })
+		end
+	end,
+})
+
+local initialEnemyDict = { "__all" }
+for _, name in ipairs(enemyChoices(currentWorld())) do
+	initialEnemyDict[#initialEnemyDict + 1] = name
+end
+
+FarmLeft:AddDropdown("EnemySelect", {
+	Values = initialEnemyDict,
+	Default = "__all",
+	Multi = true,
+	Text = "Enemies",
+	Tooltip = "Enemies from the selected map. All enemies works in dungeons too.",
+	Searchable = true,
+	FormatListValue = enemyChoiceLabel,
+})
+
+task.defer(function()
+	if Options.EnemySelect then
+		Options.EnemySelect:SetValue({ __all = true })
+	end
+end)
+
+FarmLeft:AddDropdown("Priority", {
+	Values = { "Engaged first", "Nearest", "Lowest HP", "Highest HP", "Boss first" },
+	Default = "Engaged first",
+	Multi = false,
+	Text = "Target priority",
+	Tooltip = "Engaged first = enemies your warriors are already fighting",
+})
+
+FarmLeft:AddToggle("FarmTeleport", {
+	Text = "Teleport To Mobs",
+	Default = false,
+	Tooltip = "Moves your character next to the current target before the warriors are sent",
+})
+
+FarmLeft:AddSlider("FarmTpOffset", {
+	Text = "Teleport offset",
+	Default = 6,
+	Min = 2,
+	Max = 20,
+	Rounding = 0,
+	Suffix = " studs",
+	Tooltip = "Distance kept from the enemy when teleporting",
+})
+
+FarmLeft:AddDivider()
+
+FarmLeft:AddToggle("AutoFarm", {
+	Text = "Auto Farm",
+	Default = false,
+	Tooltip = "Sends warriors to the selected target and lets them fight",
+})
+
+FarmLeft:AddSlider("ReassignDelay", {
+	Text = "Reassign delay",
+	Default = 1,
+	Min = 0.5,
+	Max = 3,
+	Rounding = 1,
+	Suffix = "s",
+	Tooltip = "Wait between retries. The hub never clicks an enemy your warriors are already fighting.",
+})
+
+FarmLeft:AddToggle("AutoWorld", {
+	Text = "Auto World",
+	Default = false,
+	Tooltip = "Teleports to the selected map when you are not there",
+})
+
+FarmLeft:AddDivider()
+
+FarmLeft:AddButton({
+	Text = "Attack Once",
+	Tooltip = "Sends warriors once. If they are already fighting, clicking again would recall them.",
+	Func = function()
+		local target = pickTarget()
+		if not target then
+			notify("Auto Farm", "No target in range", 3)
+			return
+		end
+		if assignedCount(target.model) > 0 then
+			notify("Auto Farm", "Warriors are already fighting this enemy", 4)
+			return
+		end
+		local ok, err = fireAt(target.model)
+		if not ok then
+			notify("Auto Farm", tostring(err), 4)
+		end
+	end,
+})
+
+FarmLeft:AddButton({
+	Text = "Use Current Map",
+	Tooltip = "Syncs the map dropdown to the world you are in",
+	Func = function()
+		local world = currentWorld()
+		if Options.WorldSelect then
+			Options.WorldSelect:SetValue(world)
+		end
+	end,
+})
+
+FarmLeft:AddButton({
+	Text = "Teleport To Map",
+	Tooltip = "Uses the game teleport (Teleport pass may be required)",
+	Func = function()
+		local world = selectedWorld()
+		if not world then
+			return
+		end
+		local ok, err = pcall(function()
+			Game.World:Teleport(world)
+		end)
+		notify("Teleport", ok and ("Sending to " .. world) or tostring(err), 4)
+	end,
+})
+
+FarmLeft:AddLabel("One click assigns every warrior. Re-clicking the same enemy recalls them, so the hub only fires when the target is not engaged.")
+
+local FarmRight = Tabs.Farm:AddGroupbox({
+	Side = "Right",
+	Name = "Status",
+	IconName = "activity",
+})
+
+FarmRight:AddStatGrid("FarmStats", {
+	Columns = 2,
+	Items = {
+		{ Value = "-", Text = "Target" },
+		{ Value = "-", Text = "HP" },
+		{ Value = "Idle", Text = "State" },
+		{ Value = "0", Text = "Assigned" },
+		{ Value = "0", Text = "Kills" },
+		{ Value = "0", Text = "Yen" },
+	},
+})
+
+FarmRight:AddDivider()
+
+FarmRight:AddLabel("Current map")
+FarmRight:AddLabel(currentWorld())
+
+FarmRight:AddStatusLabel("WorldInfo", {
+	MaxHeight = 140,
+	Status = "Unlocked",
+	Items = (function()
+		local items = {}
+		for _, w in ipairs(worldOrder) do
+			items[#items + 1] = {
+				Text = w.Name,
+				Status = w.Price and w.Price > 0 and ("(" .. fmt(w.Price) .. ")") or "(free)",
+			}
+		end
+		return items
+	end)(),
+})
+
+FarmRight:AddDivider()
+
+FarmRight:AddButton({
+	Text = "Reset Kills",
+	Func = function()
+		Farm.Kills = 0
+	end,
+})
+
+local FarmClicker = Tabs.Farm:AddGroupbox({
+	Side = "Right",
+	Name = "Auto Clicker",
+	IconName = "zap",
+})
+
+FarmClicker:AddToggle("AutoClicker", {
+	Text = "Auto Clicker",
+	Default = false,
+	Tooltip = "Fires the game click remote at the selected rate against the enemy you have selected",
+})
+
+FarmClicker:AddSlider("ClickCPS", {
+	Text = "Clicks per second",
+	Default = 10,
+	Min = 1,
+	Max = 50,
+	Rounding = 0,
+})
+
+FarmClicker:AddStatGrid("ClickerStats", {
+	Columns = 2,
+	Items = {
+		{ Value = "0", Text = "Clicks" },
+		{ Value = "10", Text = "CPS" },
+	},
+})
+
+FarmClicker:AddLabel("Sends ReplicatedStorage.RemoteEvent with the click payload. The enemy must be selected in game for the hit to land.")
+
+local FarmDrops = Tabs.Farm:AddGroupbox({
+	Side = "Right",
+	Name = "Auto Collect",
+	IconName = "coins",
+})
+
+FarmDrops:AddToggle("AutoCollect", {
+	Text = "Auto Collect Drops",
+	Default = false,
+	Tooltip = "Collects the money and item drops on the ground",
+})
+
+FarmDrops:AddToggle("CollectTeleport", {
+	Text = "Teleport To Drops",
+	Default = true,
+	Tooltip = "Moves to the nearest drop before collecting it",
+})
+
+FarmDrops:AddStatGrid("DropStats", {
+	Columns = 2,
+	Items = {
+		{ Value = "0", Text = "Collected" },
+		{ Value = "0", Text = "On Ground" },
+	},
+})
+
+FarmDrops:AddDivider()
+
+FarmDrops:AddButton({
+	Text = "Collect Now",
+	Func = function()
+		local folder = dropsFolder()
+		local root = rootPart()
+		if not folder or not root then
+			return
+		end
+		local count = 0
+		for _, part in ipairs(folder:GetChildren()) do
+			if (part.Position - root.Position).Magnitude <= 14 and fireCollect(part.Name) then
+				count = count + 1
+			end
+		end
+		notify("Drops", ("%d drops collected"):format(count), 3)
+	end,
+})
+
+-- ============================================================
+-- DUNGEON TAB
+-- ============================================================
+
+local DungeonLeft = Tabs.Dungeon:AddGroupbox({
+	Side = "Left",
+	Name = "Dungeon Doors",
+	IconName = "clock",
+})
+
+DungeonLeft:AddStatusLabel("DoorStatus", {
+	MaxHeight = 120,
+	Status = "Open",
+	Mode = "Relative",
+	Items = (function()
+		local items = {}
+		for _, mode in ipairs(dungeonModes()) do
+			items[#items + 1] = { Text = mode.display, Status = "No timer" }
+		end
+		return items
+	end)(),
+})
+
+local dungeonModeDict = {}
+local dungeonModeLabels = {}
+for _, mode in ipairs(dungeonModes()) do
+	dungeonModeDict[#dungeonModeDict + 1] = mode.name
+	dungeonModeLabels[mode.name] = mode.display
+end
+
+DungeonLeft:AddDropdown("DungeonMode", {
+	Values = dungeonModeDict,
+	Default = { "Easy" },
+	Multi = true,
+	Text = "Dungeon",
+	Tooltip = "Auto Join picks the first selected mode whose door is open",
+	FormatListValue = function(value)
+		return dungeonModeLabels[value] or tostring(value)
+	end,
+})
+
+DungeonLeft:AddToggle("AutoDungeonJoin", {
+	Text = "Auto Join Dungeon",
+	Default = false,
+	Tooltip = "Waits for the door timer and joins the selected dungeon",
+})
+
+DungeonLeft:AddToggle("AutoLeaveDungeon", {
+	Text = "Auto Leave Dungeon",
+	Default = false,
+	Tooltip = "Leaves at the selected room or when the run ends, clears the result card and returns to your world",
+})
+
+DungeonLeft:AddSlider("LeaveAtRoom", {
+	Text = "Leave at room",
+	Default = 10,
+	Min = 1,
+	Max = 30,
+	Rounding = 0,
+	Tooltip = "Room number that triggers the leave",
+})
+
+DungeonLeft:AddToggle("AutoLever", {
+	Text = "Auto Lever",
+	Default = false,
+	Tooltip = "Pulls the room lever when it is available",
+})
+
+DungeonLeft:AddToggle("AutoWalk", {
+	Text = "Auto Walk To Door",
+	Default = false,
+	Tooltip = "Moves your character toward the current room door",
+})
+
+DungeonLeft:AddToggle("AutoDoorTp", {
+	Text = "Teleport To Door",
+	Default = false,
+	Tooltip = "Teleports past the room door once the room is cleared",
+})
+
+DungeonLeft:AddLabel("Auto Farm also targets dungeon and battle enemies. If the battle boss is shielded it kills the minions first, then the boss.")
+
+DungeonLeft:AddDivider()
+
+DungeonLeft:AddButton("DungeonJoinNow", {
+	Text = "Join Dungeon Now",
+	Func = function()
+		local modes = selectedDungeonModes()
+		if #modes == 0 then
+			notify("Dungeon", "Select at least one dungeon", 4)
+			return
+		end
+		local mode = modes[1]
+		DungeonState.ReturnWorld = currentWorld()
+		local ok, err = joinDungeon(mode)
+		notify("Dungeon", ok and ("Joining " .. mode) or tostring(err), 4)
+	end,
+})
+
+DungeonLeft:AddButton({
+	Text = "Go To Dungeon Lobby",
+	Func = function()
+		local ok, err = pcall(function()
+			Game.World:Teleport("Dungeon")
+		end)
+		notify("Dungeon", ok and "Sending to the dungeon lobby" or tostring(err), 4)
+	end,
+})
+
+DungeonLeft:AddStatusLabel("DungeonRun", {
+	MaxHeight = 120,
+	Status = "-",
+	Items = {
+		{ Text = "Status", Status = "Not in a dungeon" },
+	},
+})
+
+local BattleRight = Tabs.Dungeon:AddGroupbox({
+	Side = "Right",
+	Name = "Battle",
+	IconName = "swords",
+})
+
+BattleRight:AddStatusLabel("BattleStatus", {
+	MaxHeight = 120,
+	Status = "Now",
+	Mode = "Relative",
+	Items = {
+		{ Text = "Boss", Status = "None" },
+		{ Text = "Boss HP", Status = "0 / 0" },
+		{ Text = "Shield", Status = "-" },
+		{ Text = "Enemies", Status = "0" },
+		{ Text = "Next battle", Status = "-" },
+	},
+})
+
+BattleRight:AddStatGrid("BattleStats", {
+	Columns = 2,
+	Items = {
+		{ Value = "0", Text = "Tickets" },
+		{ Value = "-", Text = "Daily" },
+		{ Value = "0", Text = "Crystals" },
+		{ Value = "No", Text = "In Battle" },
+	},
+})
+
+BattleRight:AddDivider()
+
+BattleRight:AddToggle("AutoBattleJoin", {
+	Text = "Auto Join Battle",
+	Default = false,
+	Tooltip = "Fires JoinBattle when the next battle spawns. Requires a battle ticket.",
+})
+
+BattleRight:AddButton("BattleJoinNow", {
+	Text = "Join Battle Now",
+	Func = function()
+		local ok, err = joinBattle()
+		notify("Battle", ok and "JoinBattle sent" or tostring(err), 4)
+	end,
+})
+
+BattleRight:AddButton("ClaimTicket", {
+	Text = "Claim Daily Ticket",
+	Func = function()
+		local ok, err = claimDailyTicket()
+		notify("Battle", ok and "Daily ticket claimed" or tostring(err), 4)
+	end,
+})
+
+BattleRight:AddLabel("Battle tickets and the daily ticket are consumed by the game. Auto Join only fires when the next battle is about to spawn.")
+
+local function battleStatusLoop()
+	while not Library.Unloaded do
+		if Library.Labels and Library.Labels.BattleStats then
+			local items = profileItems()
+			local grid = Library.Labels.BattleStats
+			local tickets = items.BattleTicket
+			local daily = items.DailyBattleTicket
+			local crystals = items.DungeonCrystals
+			grid:SetValue("Tickets", fmt(type(tickets) == "table" and tonumber(tickets.Amount) or 0))
+			if type(daily) == "table" then
+				if daily.Used then
+					grid:SetValue("Daily", "Used")
+				elseif daily.Expiration and daily.Expiration > os.time() then
+					grid:SetValue("Daily", fmtTime(daily.Expiration - os.time()))
+				else
+					grid:SetValue("Daily", "Ready")
+				end
+			else
+				grid:SetValue("Daily", "None")
+			end
+			grid:SetValue("Crystals", fmt(type(crystals) == "table" and tonumber(crystals.Amount) or 0))
+			grid:SetValue("In Battle", LP:GetAttribute("InBattle") and "Yes" or "No")
+		end
+		task.wait(1)
+	end
+end
+
+-- ============================================================
+-- EGGS TAB
+-- ============================================================
+
+local function eggModelFor(name)
+	local maps = workspace:FindFirstChild("Maps")
+	local world = currentWorld()
+	local map = maps and world and maps:FindFirstChild(world)
+	local eggs = map and map:FindFirstChild("Eggs")
+	if not eggs then
+		return nil
+	end
+	local root = rootPart()
+	local best, bestDist
+	for _, model in ipairs(eggs:GetChildren()) do
+		if model.Name == name then
+			local ok, cf = pcall(function()
+				return model:GetBoundingBox()
+			end)
+			if ok and cf then
+				local dist = root and (cf.Position - root.Position).Magnitude or 0
+				if not best or dist < bestDist then
+					best = model
+					bestDist = dist
+				end
+			end
+		end
+	end
+	return best
+end
+
+local function teleportToEgg(model)
+	local root = rootPart()
+	if not root or not model then
+		return false
+	end
+	local ok, cf, size = pcall(function()
+		return model:GetBoundingBox()
+	end)
+	if not ok or not cf or not size then
+		return false
+	end
+	root.CFrame = CFrame.new(cf.Position + Vector3.new(0, 0, size.Z * 0.5 + 6))
+	return true
+end
+
+local EggLeft = Tabs.Eggs:AddGroupbox({
+	Side = "Left",
+	Name = "Auto Open",
+	IconName = "egg",
+})
+
+-- Cheapest first: the list is built as an array because the library renders
+-- dictionary values in pairs() order.
+local eggOrder = {}
+for name, data in pairs(Game.EggData) do
+	if type(data) == "table" and data.Currency ~= "Robux" then
+		eggOrder[#eggOrder + 1] = {
+			name = name,
+			price = tonumber(data.Price) or math.huge,
+			display = data.Display or data.Name or name,
+		}
+	end
+end
+
+table.sort(eggOrder, function(a, b)
+	if a.price ~= b.price then
+		return a.price < b.price
+	end
+	return a.display < b.display
+end)
+
+local eggDict = {}
+for _, entry in ipairs(eggOrder) do
+	eggDict[#eggDict + 1] = entry.name
+end
+
+local firstEgg = eggDict[1] or "Pirate"
+
+local function eggChoiceLabel(name)
+	local data = Game.EggData and Game.EggData[name]
+	if type(data) ~= "table" then
+		return tostring(name)
+	end
+	local display = data.Display or data.Name or name
+	local price = tonumber(data.Price)
+	if price then
+		return display .. " - " .. fmt(price)
+	end
+	return display
+end
+
+EggLeft:AddDropdown("EggSelect", {
+	Values = eggDict,
+	Default = firstEgg,
+	Multi = false,
+	Text = "Egg",
+	Searchable = true,
+	FormatListValue = eggChoiceLabel,
+})
+
+EggLeft:AddToggle("AutoEgg", {
+	Text = "Auto Open",
+	Default = false,
+	Tooltip = "Uses the game auto open (stand at the egg)",
+	Callback = function(value)
+		if not Game.Ready then
+			return
+		end
+		local egg = Options.EggSelect and Options.EggSelect.Value
+		if not egg then
+			return
+		end
+		if value then
+			task.spawn(function()
+				local model = eggModelFor(egg)
+				if model then
+					teleportToEgg(model)
+					task.wait(0.5)
+				end
+				if not (Toggles.AutoEgg and Toggles.AutoEgg.Value) then
+					return
+				end
+				pcall(function()
+					Game.Egg:AutoOpenEgg(egg, model and model:GetAttribute("Index"))
+				end)
+			end)
+		else
+			pcall(function()
+				Game.Egg:SetAutoOpen(nil)
+			end)
+		end
+	end,
+})
+
+EggLeft:AddDivider()
+
+EggLeft:AddButton({
+	Text = "Open Once",
+	Func = function()
+		if not Game.Ready then
+			return
+		end
+		local egg = Options.EggSelect and Options.EggSelect.Value
+		if not egg then
+			return
+		end
+		local ok, err = pcall(function()
+			local model = eggModelFor(egg)
+			if model then
+				teleportToEgg(model)
+				task.wait(0.5)
+			end
+			Game.Egg:OpenEgg(egg, model and model:GetAttribute("Index"))
+		end)
+		if not ok then
+			notify("Eggs", tostring(err), 4)
+		end
+	end,
+})
+
+EggLeft:AddButton({
+	Text = "Stop Auto Open",
+	Func = function()
+		if Toggles.AutoEgg then
+			Toggles.AutoEgg:SetValue(false)
+		end
+		pcall(function()
+			Game.Egg:SetAutoOpen(nil)
+		end)
+	end,
+})
+
+local EggRight = Tabs.Eggs:AddGroupbox({
+	Side = "Right",
+	Name = "Egg Info",
+	IconName = "info",
+})
+
+EggRight:AddLabel("Yen eggs only. Robux eggs are hidden. Eggs open from the pedestal you are standing at.")
+
+EggRight:AddStatusLabel("EggPrices", {
+	MaxHeight = 160,
+	Status = "Yen",
+	Items = (function()
+		local items = {}
+		for _, data in pairs(Game.EggData) do
+			if type(data) == "table" and data.Display and data.Currency ~= "Robux" then
+				items[#items + 1] = {
+					Text = data.Display,
+					Status = fmt(data.Price or 0),
+					price = tonumber(data.Price) or math.huge,
+				}
+			end
+		end
+		table.sort(items, function(a, b)
+			if a.price ~= b.price then
+				return a.price < b.price
+			end
+			return a.Text < b.Text
+		end)
+		return items
+	end)(),
+})
+
+-- ============================================================
+-- REWARDS TAB
+-- ============================================================
+
+local RewardsLeft = Tabs.Rewards:AddGroupbox({
+	Side = "Left",
+	Name = "Claims",
+	IconName = "gift",
+})
+
+RewardsLeft:AddButton({
+	Text = "Claim Free Rewards",
+	Func = function()
+		local ok, result = callService("SocialService", "ClaimFreeRewards")
+		notify("Free Rewards", ok and ("Result: " .. tostring(result)) or tostring(result), 5)
+	end,
+})
+
+RewardsLeft:AddButton({
+	Text = "Daily Spin",
+	Func = function()
+		local ok, result = callService("ItemsService", "DailySpin")
+		notify("Daily Spin", ok and ("Result: " .. tostring(result)) or tostring(result), 5)
+	end,
+})
+
+RewardsLeft:AddButton({
+	Text = "Claim Group Reward",
+	Func = function()
+		local ok, result = callService("SocialService", "ClaimGroupReward")
+		notify("Group Reward", ok and ("Result: " .. tostring(result)) or tostring(result), 5)
+	end,
+})
+
+RewardsLeft:AddDivider()
+
+RewardsLeft:AddInput("CodeInput", {
+	Default = "",
+	Text = "Code",
+	Placeholder = "code here",
+	ClearTextOnFocus = true,
+})
+
+RewardsLeft:AddButton({
+	Text = "Redeem Code",
+	Func = function()
+		local code = Options.CodeInput and Options.CodeInput.Value
+		if not code or code == "" then
+			notify("Codes", "Empty code", 3)
+			return
+		end
+		local ok, result = callService("SocialService", "Redeem", code)
+		local success, reason = redeemResult(ok, result)
+		if success then
+			notify("Codes", "Redeemed " .. code, 5)
+			if Options.CodeInput then
+				Options.CodeInput:SetValue("")
+			end
+		else
+			notify("Codes", tostring(reason), 6)
+		end
+	end,
+})
+
+RewardsLeft:AddButton("CodesList", {
+	Text = "List Active Codes",
+	Func = function()
+		local codes, err = fetchCodes()
+		if not codes then
+			notify("Codes", err or "Could not fetch codes", 5)
+			return
+		end
+		if Library.Labels and Library.Labels.CodesStatus then
+			local items = {}
+			for _, entry in ipairs(codes) do
+				items[#items + 1] = { Text = entry.code, Status = entry.rewards }
+			end
+			setLabelItems(Library.Labels.CodesStatus, "CodesStatus", items)
+		end
+		notify("Active Codes", ("%d codes loaded"):format(#codes), 5)
+	end,
+})
+
+RewardsLeft:AddButton("CodesRedeemAll", {
+	Text = "Redeem All Codes",
+	Func = function()
+		task.spawn(function()
+			local codes, err = fetchCodes()
+			if not codes then
+				notify("Codes", err or "Could not fetch codes", 5)
+				return
+			end
+			local redeemed = 0
+			local failures = {}
+			for _, entry in ipairs(codes) do
+				local ok, result = callService("SocialService", "Redeem", entry.code)
+				local success, reason = redeemResult(ok, result)
+				if success then
+					redeemed = redeemed + 1
+				else
+					failures[#failures + 1] = entry.code .. ": " .. tostring(reason)
+				end
+				task.wait(0.35)
+			end
+			if #failures == 0 then
+				notify("Codes", ("Redeemed %d/%d codes"):format(redeemed, #codes), 6)
+			else
+				notify("Codes", ("Redeemed %d/%d. %s"):format(redeemed, #codes, failures[1]), 8)
+			end
+		end)
+	end,
+})
+
+local RewardsRight = Tabs.Rewards:AddGroupbox({
+	Side = "Right",
+	Name = "Codes",
+	IconName = "ticket",
+})
+
+RewardsRight:AddStatusLabel("CodesStatus", {
+	MaxHeight = 180,
+	Status = "Code",
+	Items = {
+		{ Text = "Press List Active Codes", Status = "5" },
+	},
+})
+
+RewardsRight:AddDivider()
+
+RewardsRight:AddToggle("AutoClaim", {
+	Text = "Auto Claim (60s)",
+	Default = false,
+	Tooltip = "Free rewards + daily spin every minute",
+})
+
+RewardsRight:AddLabel("Codes require joining the game's Roblox group. The reason returned by the server is shown in the notification.")
+
+task.spawn(function()
+	while not Library.Unloaded do
+		if Toggles.AutoClaim and Toggles.AutoClaim.Value and Game.Ready then
+			pcall(function()
+				callService("SocialService", "ClaimFreeRewards")
+				callService("ItemsService", "DailySpin")
+			end)
+			task.wait(60)
+		else
+			task.wait(1)
+		end
+	end
+end)
+
+-- ============================================================
+-- TRAITS TAB
+-- ============================================================
+
+local TraitLeft = Tabs.Traits:AddGroupbox({
+	Side = "Left",
+	Name = "Trait Roller",
+	IconName = "sparkles",
+})
+
+local initialTraitWarriors, initialTraitWarriorLabels = traitWarriorDict()
+if #initialTraitWarriors == 0 then
+	initialTraitWarriors = { "none" }
+	initialTraitWarriorLabels = { none = "No warriors found" }
+end
+TraitState.Labels = initialTraitWarriorLabels
+
+TraitLeft:AddDropdown("TraitWarrior", {
+	Values = initialTraitWarriors,
+	Multi = false,
+	Text = "Warrior",
+	Searchable = true,
+	FormatListValue = function(value)
+		local labels = TraitState.Labels
+		if labels and labels[value] then
+			return labels[value]
+		end
+		return tostring(value)
+	end,
+	Callback = function()
+		refreshTraitColumns()
+		updateTraitSlots()
+	end,
+})
+
+TraitLeft:AddDropdown("TraitColumn", {
+	Values = traitColumnDict(),
+	Default = "1",
+	Multi = false,
+	Text = "Column",
+})
+
+TraitLeft:AddSlider("TraitDelay", {
+	Text = "Roll delay",
+	Default = 0.8,
+	Min = 0.4,
+	Max = 3,
+	Rounding = 1,
+	Suffix = "s",
+})
+
+TraitLeft:AddDivider()
+
+TraitLeft:AddToggle("AutoTraitRoll", {
+	Text = "Auto Roll",
+	Default = false,
+	Tooltip = "Spends trait reroll tokens until the filter matches or tokens run out",
+})
+
+TraitLeft:AddButton("TraitRollOnce", {
+	Text = "Roll Once",
+	Func = function()
+		local ok, result, stopReason = rollTraitOnce()
+		if not ok then
+			notify("Traits", tostring(result), 5)
+		else
+			notify("Traits", string.format("%s%s", tostring(result), stopReason and (" (" .. stopReason .. ")") or ""), 4)
+		end
+	end,
+})
+
+TraitLeft:AddButton({
+	Text = "Refresh Warriors",
+	Func = function()
+		refreshTraitWarriors()
+		updateTraitSlots()
+	end,
+})
+
+local TraitRight = Tabs.Traits:AddGroupbox({
+	Side = "Right",
+	Name = "Filter",
+	IconName = "list-filter",
+})
+
+-- Rarity first, then the display name, so the stop list reads in progression
+-- order instead of hash order.
+local TRAIT_RARITY_ORDER = { Common = 1, Uncommon = 2, Rare = 3, Epic = 4, Legendary = 5, Mythical = 6, ["???"] = 7 }
+
+local traitFilterList = {}
+for name, data in pairs(Game.TraitData) do
+	traitFilterList[#traitFilterList + 1] = {
+		name = name,
+		label = string.format("%s (%s)", data.DisplayName or data.Name or name, data.Rarity or "?"),
+		rank = TRAIT_RARITY_ORDER[data.Rarity or ""] or 99,
+	}
+end
+
+table.sort(traitFilterList, function(a, b)
+	if a.rank ~= b.rank then
+		return a.rank < b.rank
+	end
+	return a.label:lower() < b.label:lower()
+end)
+
+local traitFilterDict = {}
+local traitFilterLabels = {}
+for _, entry in ipairs(traitFilterList) do
+	traitFilterDict[#traitFilterDict + 1] = entry.name
+	traitFilterLabels[entry.name] = entry.label
+end
+
+TraitRight:AddDropdown("TraitFilter", {
+	Values = traitFilterDict,
+	Multi = true,
+	Text = "Stop on traits",
+	Tooltip = "Auto Roll stops when one of these traits is rolled",
+	Searchable = true,
+	FormatListValue = function(value)
+		return traitFilterLabels[value] or tostring(value)
+	end,
+})
+
+TraitRight:AddDropdown("TraitRarity", {
+	Values = { "Off", "Epic+", "Legendary+", "Mythical+" },
+	Default = "Off",
+	Multi = false,
+	Text = "Stop on rarity",
+	Tooltip = "Auto Roll stops when the rolled trait is at least this rarity",
+})
+
+TraitRight:AddToggle("TraitStopOnFilter", {
+	Text = "Use trait filter",
+	Default = true,
+})
+
+TraitRight:AddStatGrid("TraitStats", {
+	Columns = 2,
+	Items = {
+		{ Value = "0", Text = "Tokens" },
+		{ Value = "0", Text = "Rolls" },
+		{ Value = "-", Text = "Last" },
+		{ Value = "1", Text = "Columns" },
+	},
+})
+
+TraitRight:AddDivider()
+
+TraitRight:AddStatusLabel("TraitSlots", {
+	MaxHeight = 120,
+	Status = "Trait",
+	Items = {
+		{ Text = "Slot 1", Status = "Empty" },
+	},
+})
+
+TraitRight:AddLabel("Tokens come from codes, the shop and rewards. The game stops the roll if the warrior cannot be rerolled.")
+
+-- ============================================================
+-- STARS / EGGS
+-- ============================================================
+--
+-- Stars are spawned per map and do not carry a stable name in the client,
+-- so the scanner does not hunt a fixed instance. It collects every
+-- interactable in range (ProximityPrompt, ClickDetector) plus any part or
+-- model whose name looks like a collectible, sorts by distance, and the
+-- loop walks the closest one: teleport, open, blacklist, next.
+
+local StarState = {
+	Candidates = {},
+	Target = nil,
+	State = "Idle",
+	Opened = 0,
+	LastOpen = 0,
+	ScanAt = 0,
+	Blacklist = {},
+	Labels = {},
+}
+
+-- Stars are the egg pedestals under workspace.Maps[world].Eggs. The client
+-- only renders the current world, so the scan reads that folder directly.
+-- Robux eggs are skipped: they cannot be opened with yen.
+local function starPos(inst)
+	if not inst or not inst.Parent then
+		return nil
+	end
+	if inst:IsA("BasePart") then
+		return inst.Position
+	end
+	if inst:IsA("Model") then
+		local ok, cf = pcall(function()
+			return inst:GetBoundingBox()
+		end)
+		if ok and cf then
+			return cf.Position
+		end
+	end
+	return nil
+end
+
+local function starCandidates()
+	local list = {}
+	local root = rootPart()
+	if not root then
+		return list
+	end
+	local maps = workspace:FindFirstChild("Maps")
+	local world = currentWorld()
+	local map = maps and world and maps:FindFirstChild(world)
+	local eggs = map and map:FindFirstChild("Eggs")
+	if not eggs then
+		return list
+	end
+	local rootPos = root.Position
+	for _, egg in ipairs(eggs:GetChildren()) do
+		local data = Game.EggData and Game.EggData[egg.Name]
+		if type(data) == "table" and data.Currency ~= "Robux" then
+			local pos = starPos(egg)
+			if pos then
+				local dist = (pos - rootPos).Magnitude
+				list[#list + 1] = {
+					inst = egg,
+					eggName = egg.Name,
+					index = egg:GetAttribute("Index"),
+					pos = pos,
+					dist = dist,
+					name = egg:GetFullName(),
+					display = data.Display or egg.Name,
+					key = egg:GetFullName() .. "#" .. tostring(egg:GetAttribute("Index") or 0),
+				}
+			end
+		end
+	end
+	table.sort(list, function(a, b)
+		return a.dist < b.dist
+	end)
+	return list
+end
+
+local function eggStandPos(cand)
+	local ok, cf, size = pcall(function()
+		return cand.inst:GetBoundingBox()
+	end)
+	if ok and cf and size then
+		return cf.Position + Vector3.new(0, 0, size.Z * 0.5 + 6)
+	end
+	local pos = starPos(cand.inst)
+	if pos then
+		return pos + Vector3.new(0, 2, 6)
+	end
+	return nil
+end
+
+local function openStar(cand)
+	if not cand or not cand.inst or not cand.inst.Parent then
+		return false, "egg gone"
+	end
+	if not Game.Ready or not Game.Egg then
+		return false, "game not ready"
+	end
+	local ok, err = pcall(function()
+		Game.Egg:OpenEgg(cand.eggName, cand.index)
+	end)
+	if not ok then
+		return false, tostring(err)
+	end
+	return true
+end
+
+local function refreshStarList()
+	local list = starCandidates()
+	StarState.Candidates = list
+	StarState.ScanAt = os.clock()
+	local values = {}
+	local labels = {}
+	for _, cand in ipairs(list) do
+		local suffix = cand.index and (" #" .. tostring(cand.index)) or ""
+		values[#values + 1] = cand.key
+		labels[cand.key] = string.format("%s%s [%d studs]", cand.display, suffix, math.floor(cand.dist))
+	end
+	if #values == 0 then
+		values = { "none" }
+		labels.none = "No Yen egg in this world"
+	end
+	StarState.Labels = labels
+	if Options.StarTarget then
+		Options.StarTarget:SetValues(values)
+	end
+	return list
+end
+
+StarState.Scan = refreshStarList
+
+local function starLoop()
+	while not Library.Unloaded do
+		local active = Toggles.AutoOpenStars and Toggles.AutoOpenStars.Value and Game.Ready
+		if active then
+			local now = os.clock()
+			if now - StarState.ScanAt >= 2 then
+				StarState.ScanAt = now
+				StarState.Candidates = starCandidates()
+			end
+
+			local pick
+			for _, cand in ipairs(StarState.Candidates) do
+				local blockedUntil = StarState.Blacklist[cand.inst]
+				if cand.inst.Parent and (not blockedUntil or blockedUntil <= now) then
+					pick = cand
+					break
+				end
+			end
+
+			local root = rootPart()
+			if not pick then
+				StarState.State = #StarState.Candidates == 0 and "No Yen egg in this world" or "Waiting"
+			elseif not root then
+				StarState.State = "No character"
+			else
+				local pos = starPos(pick.inst) or pick.pos
+				local dist = pos and (pos - root.Position).Magnitude or math.huge
+				local tpOn = Toggles.StarTeleport and Toggles.StarTeleport.Value
+				local delay = Options.StarDelay and Options.StarDelay.Value or 0.8
+				if dist > 12 then
+					if tpOn then
+						StarState.State = "Teleporting"
+						StarState.Target = pick
+						local stand = eggStandPos(pick)
+						if stand then
+							root.CFrame = CFrame.new(stand)
+						end
+						task.wait(0.3)
+					else
+						StarState.State = "Out of range"
+					end
+				elseif now - StarState.LastOpen >= delay then
+					StarState.LastOpen = now
+					StarState.Target = pick
+					local ok, err = openStar(pick)
+					if ok then
+						StarState.Opened = StarState.Opened + 1
+						StarState.State = "Opened " .. pick.display
+					else
+						StarState.State = "Open failed: " .. tostring(err)
+						StarState.Blacklist[pick.inst] = now + 8
+					end
+				end
+			end
+		else
+			StarState.State = "Idle"
+		end
+		task.wait(0.25)
+	end
+end
+
+local function starStatusLoop()
+	while not Library.Unloaded do
+		local closest = StarState.Candidates[1]
+		local root = rootPart()
+		local dist = "-"
+		if closest then
+			local pos = starPos(closest.inst) or closest.pos
+			if root and pos then
+				dist = string.format("%d studs", (pos - root.Position).Magnitude)
+			end
+		end
+		setLabelItems(Library.Labels.StarStatus, "StarStatus", {
+			{ Text = "State", Status = StarState.State },
+			{ Text = "Eggs", Status = tostring(#StarState.Candidates) },
+			{ Text = "Closest", Status = closest and (closest.display .. " (" .. dist .. ")") or "-" },
+			{ Text = "Opened", Status = tostring(StarState.Opened) },
+		})
+		task.wait(0.5)
+	end
+end
+
+-- ============================================================
+-- MISC TAB
+-- ============================================================
+
+local MiscLeft = Tabs.Misc:AddGroupbox({
+	Side = "Left",
+	Name = "Character",
+	IconName = "user",
+})
+
+MiscLeft:AddSlider("WalkSpeed", {
+	Text = "Walk speed",
+	Default = 22,
+	Min = 16,
+	Max = 200,
+	Rounding = 0,
+	Callback = function(value)
+		local hum = humanoid()
+		if hum then
+			hum.WalkSpeed = value
+		end
+	end,
+})
+
+MiscLeft:AddSlider("JumpPower", {
+	Text = "Jump power",
+	Default = 50,
+	Min = 50,
+	Max = 300,
+	Rounding = 0,
+	Callback = function(value)
+		local hum = humanoid()
+		if hum then
+			hum.JumpPower = value
+			hum.UseJumpPower = true
+		end
+	end,
+})
+
+MiscLeft:AddToggle("InfiniteJump", {
+	Text = "Infinite Jump",
+	Default = false,
+})
+
+UserInputService.JumpRequest:Connect(function()
+	if Toggles.InfiniteJump and Toggles.InfiniteJump.Value then
+		local hum = humanoid()
+		if hum then
+			hum:ChangeState(Enum.HumanoidStateType.Jumping)
+		end
+	end
+end)
+
+local MiscRight = Tabs.Misc:AddGroupbox({
+	Side = "Right",
+	Name = "Session",
+	IconName = "power",
+})
+
+MiscRight:AddToggle("AntiAFK", {
+	Text = "Anti AFK",
+	Default = true,
+})
+
+LP.Idled:Connect(function()
+	if Toggles.AntiAFK and Toggles.AntiAFK.Value then
+		pcall(function()
+			local vu = game:GetService("VirtualUser")
+			vu:CaptureController()
+			vu:ClickButton2(Vector2.new())
+		end)
+	end
+end)
+
+MiscRight:AddButton({
+	Text = "Rejoin Server",
+	Func = function()
+		TeleportService:Teleport(game.PlaceId, LP)
+	end,
+})
+
+MiscRight:AddDivider()
+
+MiscRight:AddButton({
+	Text = "Copy JobId",
+	Func = function()
+		if setclipboard then
+			setclipboard(game.JobId)
+			notify("JobId", game.JobId, 5)
+		end
+	end,
+})
+
+local StarsGroup = Tabs.Misc:AddGroupbox({
+	Side = "Right",
+	Name = "Stars",
+	IconName = "sparkles",
+})
+
+StarsGroup:AddToggle("AutoOpenStars", {
+	Text = "Auto Open Stars",
+	Default = false,
+	Tooltip = "Takes the closest Yen egg of the current world, teleports to the pedestal and opens it",
+})
+
+StarsGroup:AddToggle("StarTeleport", {
+	Text = "Teleport To Star",
+	Default = true,
+	Tooltip = "Eggs cannot be opened from range. The loop teleports on top of the pedestal before opening.",
+})
+
+StarsGroup:AddSlider("StarDelay", {
+	Text = "Open delay",
+	Default = 0.8,
+	Min = 0.3,
+	Max = 3,
+	Rounding = 1,
+	Suffix = "s",
+	Tooltip = "Wait between two open attempts",
+})
+
+StarsGroup:AddDivider()
+
+StarsGroup:AddButton("StarScan", {
+	Text = "Scan Eggs",
+	Tooltip = "Lists the Yen eggs of the current world, closest first",
+	Func = function()
+		local list = refreshStarList()
+		notify("Stars", ("%d Yen eggs found"):format(#list), 5)
+	end,
+})
+
+StarsGroup:AddDropdown("StarTarget", {
+	Values = { "none" },
+	Default = "none",
+	Multi = false,
+	Text = "Target",
+	Searchable = true,
+	FormatListValue = function(value)
+		local labels = StarState.Labels
+		if labels and labels[value] then
+			return labels[value]
+		end
+		return value == "none" and "Nothing scanned yet" or tostring(value)
+	end,
+})
+
+StarsGroup:AddButton("StarTeleportNow", {
+	Text = "Teleport To Selected",
+	Func = function()
+		local value = Options.StarTarget and Options.StarTarget.Value
+		if type(value) ~= "string" or value == "none" then
+			notify("Stars", "Scan and pick a target first", 4)
+			return
+		end
+		for _, cand in ipairs(StarState.Candidates) do
+			if cand.key == value then
+				local stand = eggStandPos(cand)
+				local root = rootPart()
+				if stand and root then
+					root.CFrame = CFrame.new(stand)
+					notify("Stars", "Teleported to " .. cand.display, 3)
+				end
+				return
+			end
+		end
+		notify("Stars", "Target is not in the last scan", 4)
+	end,
+})
+
+StarsGroup:AddStatusLabel("StarStatus", {
+	MaxHeight = 120,
+	Status = "Idle",
+	Items = {
+		{ Text = "State", Status = "Idle" },
+		{ Text = "Eggs", Status = "0" },
+		{ Text = "Closest", Status = "-" },
+		{ Text = "Opened", Status = "0" },
+	},
+})
+
+StarsGroup:AddLabel("Reads workspace.Maps[world].Eggs. Only Yen eggs are listed and opened; Robux eggs are skipped. The loop always takes the closest one.")
+
+-- ============================================================
+-- UI SETTINGS
+-- ============================================================
+
+local MenuGroup = Tabs["UI Settings"]:AddGroupbox({
+	Side = "Left",
+	Name = "Menu",
+	IconName = "wrench",
+})
+
+MenuGroup:AddToggle("KeybindMenuOpen", {
+	Default = Library.KeybindFrame.Visible,
+	Text = "Open Keybind Menu",
+	Callback = function(value)
+		Library.KeybindFrame.Visible = value
+	end,
+})
+
+MenuGroup:AddToggle("ShowCustomCursor", {
+	Text = "Custom Cursor",
+	Default = Library.ShowCustomCursor,
+	Callback = function(Value)
+		Library.ShowCustomCursor = Value
+	end,
+})
+
+MenuGroup:AddToggle("AlwaysOnTop", {
+	Text = "Always On Top",
+	Default = Window.AlwaysOnTop,
+	Callback = function(Value)
+		Window:SetAlwaysOnTop(Value)
+	end,
+})
+
+MenuGroup:AddToggle("SnowEffect", {
+	Text = "Snow Background",
+	Default = true,
+	Callback = function(Value)
+		if Window.SetSnowEnabled then
+			Window:SetSnowEnabled(Value)
+		end
+	end,
+})
+
+MenuGroup:AddDropdown("NotificationSide", {
+	Values = { "Left", "Right" },
+	Default = "Right",
+	Text = "Notification Side",
+	Callback = function(Value)
+		Library:SetNotifySide(Value)
+	end,
+})
+
+MenuGroup:AddDropdown("DPIDropdown", {
+	Values = { "50%", "75%", "100%", "125%", "150%", "175%", "200%" },
+	Default = "100%",
+	Text = "DPI Scale",
+	Callback = function(Value)
+		Value = tostring(Value or "100%"):gsub("%%", "")
+		Library:SetDPIScale(tonumber(Value) or 100)
+	end,
+})
+
+MenuGroup:AddSlider("UICornerSlider", {
+	Text = "Corner Radius",
+	Default = Library.CornerRadius,
+	Min = 0,
+	Max = 20,
+	Rounding = 0,
+	Callback = function(value)
+		Window:SetCornerRadius(value)
+	end,
+})
+
+MenuGroup:AddDivider()
+MenuGroup:AddLabel("Menu bind")
+	:AddKeyPicker("MenuKeybind", { Default = "RightShift", NoUI = true, Text = "Menu keybind" })
+
+MenuGroup:AddButton({
+	Text = "Unload",
+	Func = function()
+		Library:Unload()
+	end,
+})
+
+Library.ToggleKeybind = Options.MenuKeybind
+
+-- ============================================================
+-- CONFIG / THEME
+-- ============================================================
+
+ThemeManager:SetLibrary(Library)
+SaveManager:SetLibrary(Library)
+
+if SaveManager.Ignore then
+	for _, Key in {
+		"BackgroundColor", "MainColor", "AccentColor", "OutlineColor",
+		"FontColor", "FontFace", "BackgroundImage",
+		"ThemeManager_ThemeList", "ThemeManager_CustomThemeList",
+		"ThemeManager_CustomThemeName", "ThemeManager_ThemeJSON",
+	} do
+		SaveManager.Ignore[Key] = nil
+	end
+end
+
+SaveManager:SetIgnoreIndexes({ "MenuKeybind" })
+
+ThemeManager:SetFolder("ZexHub/AnimeWarlords")
+SaveManager:SetFolder("ZexHub/AnimeWarlords")
+SaveManager:SetSubFolder("main")
+
+SaveManager:BuildConfigSection(Tabs["UI Settings"])
+ThemeManager:ApplyToTab(Tabs["UI Settings"])
+
+SaveManager:LoadAutoloadConfig()
+
+-- ============================================================
+-- LOOPS / EXPORTS
+-- ============================================================
+
+getgenv().ZexAW = {
+	Library = Library,
+	Options = Options,
+	Toggles = Toggles,
+	Farm = Farm,
+	Dungeon = DungeonState,
+	Traits = TraitState,
+	Stars = StarState,
+	Clicker = Clicker,
+	Drops = DropState,
+	Game = Game,
+}
+
+task.spawn(farmLoop)
+task.spawn(autoClickLoop)
+task.spawn(autoCollectLoop)
+task.spawn(worldLoop)
+task.spawn(farmStatusLoop)
+task.spawn(dungeonLoop)
+task.spawn(battleStatusLoop)
+task.spawn(traitAutoLoop)
+task.spawn(traitStatusLoop)
+task.spawn(starLoop)
+task.spawn(starStatusLoop)
+
+task.defer(function()
+	refreshTraitWarriors()
+	updateTraitSlots()
+
+	local dpiValue = Options.DPIDropdown and Options.DPIDropdown.Value
+	if typeof(dpiValue) == "table" then
+		for k, v in dpiValue do
+			if v == true then
+				dpiValue = k
+				break
+			elseif typeof(k) == "number" then
+				dpiValue = v
+				break
+			end
+		end
+	end
+	if typeof(dpiValue) == "string" then
+		Library:SetDPIScale(tonumber((dpiValue:gsub("%%", ""))) or 100)
+	elseif typeof(dpiValue) == "number" then
+		Library:SetDPIScale(dpiValue)
+	end
+
+	if Window.SetSnowEnabled then
+		local snowOn = true
+		if Toggles.SnowEffect then
+			snowOn = Toggles.SnowEffect.Value == true
+		end
+		Window:SetSnowEnabled(false)
+		task.wait()
+		Window:SetSnowEnabled(snowOn)
+	end
+end)
