@@ -1,4 +1,5 @@
-
+-- Anime Warlords Simulator - ZEX HUB
+-- UI: Zex UI Library (Linoria fork)
 
 local repo = "https://raw.githubusercontent.com/SETHHHX/Zex-Ui-Lib/main/"
 
@@ -684,11 +685,60 @@ local function inDungeonArena(part)
 	return root ~= nil and (part.Position - root.Position).Magnitude <= 1200
 end
 
+-- The guide controller decides the active room with RoomModel:GetBoundingBox().
+-- Keeping the farm inside the same box stops it from teleporting through a
+-- closed door into the next room's spawn before the current one is cleared.
+local RoomGate = { dungeon = nil, room = nil, model = nil, box = nil }
+
+local function currentRoomBox()
+	local id = LP:GetAttribute("InDungeon")
+	if not id then
+		return nil
+	end
+	local folder = workspace:FindFirstChild("Dungeons")
+	local dungeon = folder and folder:FindFirstChild(id)
+	local room = dungeon and dungeon:GetAttribute("Room")
+	if not room or room <= 0 then
+		return nil
+	end
+	local model = dungeon:FindFirstChild("Room" .. room)
+	if RoomGate.dungeon ~= dungeon or RoomGate.room ~= room or RoomGate.model ~= model then
+		RoomGate.dungeon = dungeon
+		RoomGate.room = room
+		RoomGate.model = model
+		RoomGate.box = nil
+		if model then
+			local ok, cf, size = pcall(function()
+				return model:GetBoundingBox()
+			end)
+			if ok and cf and size then
+				RoomGate.box = { cf = cf, size = size }
+			end
+		end
+	end
+	return RoomGate.box
+end
+
+local function insideCurrentRoom(part)
+	local box = currentRoomBox()
+	if not box then
+		return true
+	end
+	local p = box.cf:PointToObjectSpace(part.Position)
+	local half = box.size / 2
+	-- Same margin the game guide uses: 4 studs in from the horizontal edges
+	-- and a 20 stud vertical pad.
+	if math.abs(p.X) > half.X - 4 or math.abs(p.Z) > half.Z - 4 then
+		return false
+	end
+	return math.abs(p.Y) <= half.Y + 20
+end
+
 local function runPool(list)
 	if LP:GetAttribute("InDungeon") then
 		local only = {}
 		for _, entry in ipairs(list) do
-			if inDungeonArena(entry.part) then
+			if inDungeonArena(entry.part) and insideCurrentRoom(entry.part) then
 				only[#only + 1] = entry
 			end
 		end
@@ -809,6 +859,8 @@ end
 
 Farm.DebugPick = pickTarget
 Farm.DebugBattle = battleInfo
+Farm.DebugRoom = currentRoomBox
+Farm.InRoom = insideCurrentRoom
 
 -- True when the boss or one of its minions is currently alive in the folder.
 -- Used to drop a stale open-world target the moment a battle starts.
@@ -845,7 +897,7 @@ local function targetValid(entry)
 	-- character is inside a run; otherwise the farm keeps hitting a mob that
 	-- is not even in the same arena.
 	if LP:GetAttribute("InDungeon") then
-		return inDungeonArena(part)
+		return inDungeonArena(part) and insideCurrentRoom(part)
 	end
 	local battle = battleInfo()
 	if battle.active and battle.bossName and entry.enemy ~= battle.bossName then
@@ -1164,6 +1216,9 @@ local DungeonState = {
 	LastLever = 0,
 	LastWalk = 0,
 	LastDoorTp = 0,
+	DoorTpRoom = nil,
+	DoorTpAt = 0,
+	DoorTpDir = nil,
 	LastBattleJoin = 0,
 	LastLeave = 0,
 	LastLeaveNotice = 0,
@@ -1298,9 +1353,12 @@ local function dungeonEnemyCount()
 	local count = 0
 	local folder = workspace:FindFirstChild("Enemies")
 	if folder then
+		local inDungeon = LP:GetAttribute("InDungeon") ~= nil
 		for _, part in ipairs(folder:GetChildren()) do
 			if (part:GetAttribute("Health") or 0) > 0 and not part:GetAttribute("Dead") then
-				count = count + 1
+				if not inDungeon or (inDungeonArena(part) and insideCurrentRoom(part)) then
+					count = count + 1
+				end
 			end
 		end
 	end
@@ -1462,10 +1520,10 @@ local function dungeonLoop()
 				end
 			end
 
-			if dungeon and not dungeon:GetAttribute("Intermission") and room > 0 then
+			if dungeon and room > 0 then
 				local roomModel = dungeon:FindFirstChild("Room" .. room)
 				if roomModel then
-					if Toggles.AutoLever and Toggles.AutoLever.Value then
+					if Toggles.AutoLever and Toggles.AutoLever.Value and not dungeon:GetAttribute("Intermission") then
 						local lever = roomModel:FindFirstChild("Lever", true)
 						local prompt = lever and lever:FindFirstChildWhichIsA("ProximityPrompt", true)
 						if prompt and prompt.Enabled and os.clock() - DungeonState.LastLever > 1.5 then
@@ -1475,7 +1533,7 @@ local function dungeonLoop()
 							end
 						end
 					end
-					if Toggles.AutoWalk and Toggles.AutoWalk.Value then
+					if Toggles.AutoWalk and Toggles.AutoWalk.Value and not dungeon:GetAttribute("Intermission") then
 						local door = roomModel:FindFirstChild("Door")
 						local hum = humanoid()
 						if door and hum and os.clock() - DungeonState.LastWalk > 0.4 then
@@ -1498,24 +1556,44 @@ local function dungeonLoop()
 					if Toggles.AutoDoorTp and Toggles.AutoDoorTp.Value then
 						-- Only once the room is cleared. Firing during the fight
 						-- would pull the character off the enemies the farm is on.
-						local amount = roomModel:GetAttribute("RuntimeAmount")
+						local amount = tonumber(roomModel:GetAttribute("RuntimeAmount"))
 						local door = roomModel:FindFirstChild("Door")
-						if amount == 0 and door and os.clock() - DungeonState.LastDoorTp > 0.5 then
-							DungeonState.LastDoorTp = os.clock()
-							local position
-							if door:IsA("BasePart") then
-								position = door.Position
-							elseif door:IsA("Model") then
-								position = door:GetPivot().Position
+						if amount == 0 and door then
+							if DungeonState.DoorTpRoom ~= room then
+								DungeonState.DoorTpRoom = room
+								DungeonState.DoorTpAt = 0
+								DungeonState.DoorTpDir = nil
 							end
-							local root = rootPart()
-							if position and root then
-								local flat = position - root.Position
-								flat = Vector3.new(flat.X, 0, flat.Z)
-								local dir = flat.Magnitude > 1 and flat.Unit or Vector3.new(0, 0, 0)
-								local target = position + dir * 8 + Vector3.new(0, 3, 0)
-								if (target - root.Position).Magnitude > 6 then
-									root.CFrame = CFrame.new(target)
+							if os.clock() - DungeonState.LastDoorTp > 0.5 then
+								DungeonState.LastDoorTp = os.clock()
+								local position
+								if door:IsA("BasePart") then
+									position = door.Position
+								elseif door:IsA("Model") then
+									position = door:GetPivot().Position
+								end
+								local root = rootPart()
+								if position and root then
+									local dir = DungeonState.DoorTpDir
+									if not dir then
+										local flat = position - root.Position
+										flat = Vector3.new(flat.X, 0, flat.Z)
+										dir = flat.Magnitude > 2 and flat.Unit or nil
+										DungeonState.DoorTpDir = dir
+									end
+									-- Stand on the door first: the trigger is the door
+									-- itself, and a frame of contact is enough.
+									local target = Vector3.new(position.X, root.Position.Y, position.Z)
+									if (target - root.Position).Magnitude > 4 then
+										root.CFrame = CFrame.new(target)
+										DungeonState.DoorTpAt = os.clock()
+									elseif DungeonState.DoorTpAt == 0 then
+										DungeonState.DoorTpAt = os.clock()
+									elseif os.clock() - DungeonState.DoorTpAt > 1.2 and dir then
+										-- Contact did not advance the room: step
+										-- through the doorway.
+										root.CFrame = CFrame.new(Vector3.new(position.X + dir.X * 10, root.Position.Y, position.Z + dir.Z * 10))
+									end
 								end
 							end
 						end
