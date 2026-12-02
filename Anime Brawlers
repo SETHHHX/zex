@@ -2,6 +2,32 @@
 -- Built around GameRemotes.Action and the live snapshot.
 
 local repo = "https://raw.githubusercontent.com/SETHHHX/Zex-Ui-Lib/main/"
+
+-- Cada ejecucion deja su propio ScreenGui en CoreGui. Si no se limpian, el
+-- usuario termina clickeando una ventana vieja cuyos callbacks escriben en un
+-- CFG que ya no existe: el toggle se ve, pero el script vivo nunca se entera.
+-- Se limpia ANTES de cargar la libreria, porque ella crea su ScreenGui al cargar.
+do
+    local coreGui = game:GetService("CoreGui")
+    local parents = { coreGui }
+    local robloxGui = coreGui:FindFirstChild("RobloxGui")
+    if robloxGui then
+        parents[#parents + 1] = robloxGui
+    end
+    local localPlayer = game:GetService("Players").LocalPlayer
+    local playerGui = localPlayer and localPlayer:FindFirstChildOfClass("PlayerGui")
+    if playerGui then
+        parents[#parents + 1] = playerGui
+    end
+    for _, parent in ipairs(parents) do
+        for _, child in ipairs(parent:GetChildren()) do
+            if child:IsA("ScreenGui") and child.Name == "Obsidian" then
+                pcall(function() child:Destroy() end)
+            end
+        end
+    end
+end
+
 local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
 
 if not Library:GetIcon("user") then
@@ -141,13 +167,52 @@ local function sendAction(actionName, a, b, c)
     return ok
 end
 
--- GetSnapshot puede quedarse colgado si se invoca demasiado seguido. Un solo
--- hilo en vuelo + cache de 0.75 s evita colgar el Heartbeat y multiplicar llamadas.
+-- El servidor empuja el snapshot completo por SnapshotChanged en cada cambio.
+-- InvokeServer("GetSnapshot") devuelve nil si se llama seguido (throttle), asi que
+-- la fuente real es el evento y el invoke queda solo como arranque/respaldo.
+-- Si habia una instancia anterior viva, se apaga antes de arrancar esta: los
+-- loops viejos siguen tocando CFG y pelear con la instancia nueva.
+local previous = type(getgenv) == "function" and getgenv().LUNAR or nil
+if type(previous) == "table" then
+    if type(previous.stop) == "function" then
+        pcall(previous.stop)
+    end
+    previous.dead = true
+end
+
+local connections = getgenv().LUNAR_CONNS
+if type(connections) ~= "table" then
+    connections = {}
+end
+if type(getgenv) == "function" then
+    getgenv().LUNAR_CONNS = connections
+end
+for _, conn in ipairs(connections) do
+    pcall(function() conn:Disconnect() end)
+end
+table.clear(connections)
+
 local snapshotCache = nil
 local snapshotAt = 0
 local snapshotPending = false
 local snapshotPendingAt = 0
-local SNAPSHOT_HANG = 5
+local snapshotPrimed = false
+local SNAPSHOT_HANG = 10
+local SNAPSHOT_MAX_AGE = 20
+
+local function applySnapshot(data)
+    if type(data) == "table" then
+        snapshotCache = data
+        snapshotAt = tick()
+        return true
+    end
+    return false
+end
+
+local snapshotChanged = GameRemotes:FindFirstChild("SnapshotChanged")
+if snapshotChanged then
+    connections[#connections + 1] = snapshotChanged.OnClientEvent:Connect(applySnapshot)
+end
 
 local function refreshSnapshot()
     -- Si la llamada anterior nunca volvio, se da por muerta y se relanza.
@@ -160,9 +225,8 @@ local function refreshSnapshot()
         local ok, data = pcall(function()
             return GameRemotes.GetSnapshot:InvokeServer()
         end)
-        if ok and type(data) == "table" then
-            snapshotCache = data
-            snapshotAt = tick()
+        if ok then
+            applySnapshot(data)
         end
         snapshotPending = false
     end)
@@ -171,15 +235,18 @@ end
 local function getSnapshot(force)
     local now = tick()
     if snapshotCache then
-        if force or now - snapshotAt >= 0.75 then
+        if force or now - snapshotAt >= SNAPSHOT_MAX_AGE then
             refreshSnapshot()
         end
         return snapshotCache
     end
     refreshSnapshot()
-    local deadline = now + 2
-    while tick() < deadline and not snapshotCache do
-        task.wait(0.05)
+    if not snapshotPrimed then
+        snapshotPrimed = true
+        local deadline = now + 2
+        while tick() < deadline and not snapshotCache do
+            task.wait(0.05)
+        end
     end
     return snapshotCache
 end
@@ -302,6 +369,8 @@ local CFG = {
     autoRift = false,
     autoTrial = false,
     autoCastle = false,
+    autoModeLeave = true,
+    leaveAtRoom = 0,
     autoFuse = false,
     fuseTargetUid = "",
     fuseRarities = { Common = true, Uncommon = true },
@@ -326,6 +395,24 @@ local CFG = {
     webhookUrl = "",
     queueOnTeleport = true,
 }
+
+-- El dropdown multi puede entregar {"Common", "Uncommon"} o {Common = true, Uncommon = true}.
+-- En el segundo caso hay que leer las claves: iterar los valores dejaba el filtro
+-- como {[true] = true} y ninguna rareza coincidia, asi que el fuse nunca disparaba.
+local function raritySet(list)
+    local set = {}
+    if type(list) ~= "table" then
+        return set
+    end
+    for key, value in pairs(list) do
+        if type(key) == "string" then
+            set[key] = true
+        elseif type(value) == "string" then
+            set[value] = true
+        end
+    end
+    return set
+end
 
 local bot = {
     attacks = 0,
@@ -352,6 +439,10 @@ local bot = {
     trials = 0,
     castles = 0,
     fuses = 0,
+    fuseBusy = false,
+    fuseLastOk = nil,
+    fuseDrops = 0,
+    fuseBackoff = 0,
     sells = 0,
     milestones = 0,
     passives = 0,
@@ -388,7 +479,22 @@ local updateStatus
 
 -- Debug/control surface: permite inspeccionar y forzar flags desde consola.
 if type(getgenv) == "function" then
-    getgenv().LUNAR = { CFG = CFG, bot = bot, getSnapshot = getSnapshot, sendAction = sendAction }
+    getgenv().LUNAR = {
+        CFG = CFG,
+        bot = bot,
+        Library = Library,
+        Options = Options,
+        getSnapshot = getSnapshot,
+        sendAction = sendAction,
+        setAutoFuse = function(value)
+            CFG.autoFuse = value and true or false
+            local option = Options and Options.AutoFuseToggle
+            if option and type(option.SetValue) == "function" then
+                pcall(function() option:SetValue(CFG.autoFuse) end)
+            end
+            return CFG.autoFuse
+        end,
+    }
 end
 
 --------------------------------------------------------------------------------
@@ -1008,74 +1114,100 @@ local function standOn(part)
     end)
 end
 
-local function useGate(id)
-    sendAction("BuyIsland", id)
-    local gate = IslandPortals.Gate(id)
-    if gate and standOn(gate) then
-        task.wait(0.2)
-        return sendAction("EnterIslandGate", id)
+-- Sin pase Teleport el servidor solo acepta "Travel" estando encima del
+-- portal de isla de ese mundo (PortaisEntreIlhas.Portal<Nombre>). El hub se
+-- recrea cuando cambias de mapa, asi que se resuelve en cada intento.
+local function portalFor(world)
+    local entry = IslandPortals.Get(world)
+    if type(entry) ~= "table" then
+        return nil
+    end
+    local folder = workspace:FindFirstChild("PortaisEntreIlhas")
+    for _, name in ipairs(entry.PortalNames or {}) do
+        local part = folder and folder:FindFirstChild(name)
+        if part and part:IsA("BasePart") then
+            return part
+        end
+    end
+    -- El hub se recrea al cambiar de mapa; si el portal todavia no esta ahi se
+    -- busca por nombre en el workspace antes de rendirse.
+    for _, name in ipairs(entry.PortalNames or {}) do
+        for _, object in ipairs(workspace:GetDescendants()) do
+            if object.Name == name and object:IsA("BasePart") then
+                return object
+            end
+        end
+    end
+    local gate = IslandPortals.Gate(world)
+    if gate and gate:IsA("BasePart") then
+        return gate
+    end
+    return nil
+end
+
+local function travelOnce(world)
+    if serverWorld() == world then
+        return true
     end
 
-    local entry = IslandPortals.Get(id)
-    local portal = entry and IslandPortals.Portal(entry)
-    if portal and standOn(portal) then
-        task.wait(0.2)
-        return sendAction("EnterIslandGate", id)
+    for attempt = 1, 4 do
+        local part = portalFor(world)
+        if part and standOn(part) then
+            task.wait(0.4)
+            sendAction("Travel", world)
+            for _ = 1, 10 do
+                task.wait(0.4)
+                if serverWorld() == world then
+                    return true
+                end
+            end
+        end
+        if attempt < 4 then
+            task.wait(1.5)
+        end
     end
     return false
 end
 
 local function travelToMap(target)
+    target = tonumber(target)
     if not target then
         return false
+    end
+    if type(getgenv) == "function" and type(getgenv().DEBUG_TRAVEL) == "function" then
+        getgenv().DEBUG_TRAVEL(target, serverWorld(), debug.traceback("", 2))
     end
 
     local snapshot = getSnapshot()
     if snapshot and snapshot.Passes and snapshot.Passes.Teleport then
-        return sendAction("Travel", target)
-    end
-
-    local from = serverWorld()
-    if from == target then
+        sendAction("Travel", target)
         return true
     end
 
+    if serverWorld() == target then
+        return true
+    end
+
+    if travelOnce(target) then
+        return true
+    end
+
+    -- Respaldo: saltar mundo por mundo acercandose al portal de cada uno.
+    local from = serverWorld()
     local direction = target > from and 1 or -1
     local guard = 0
-    while from ~= target and guard < 8 do
+    while serverWorld() ~= target and guard < 8 do
         guard += 1
-        local nextWorld = from + direction
-        if nextWorld < 1 or nextWorld > 7 then
+        local current = serverWorld()
+        local step = current + direction
+        if step < 1 or step > 7 then
             break
         end
-        if not useGate(nextWorld) then
+        if not travelOnce(step) then
             break
-        end
-        task.wait(2)
-        local after = serverWorld()
-        if after == from then
-            break
-        end
-        from = after
-    end
-
-    if from == target then
-        return true
-    end
-
-    local entry = IslandPortals.Get(target)
-    local arrival = entry and IslandPortals.Arrival(entry)
-    if arrival then
-        local root = LocalPlayer.Character
-            and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-        if root then
-            pcall(function()
-                root.CFrame = arrival
-            end)
         end
     end
 
-    sendAction("Travel", target)
     return serverWorld() == target
 end
 
@@ -1101,24 +1233,16 @@ end
 
 local function raidPortal(world)
     local portals = workspace:FindFirstChild("RaidPortals")
-    local exit = portals and portals:FindFirstChild("RaidExit" .. tostring(world))
-    local exitPart = exit and exit:FindFirstChild("Entry")
-    local target = exitPart and exitPart.Position
+    local entrance = portals and portals:FindFirstChild("RaidEntrance" .. tostring(world))
+    local part = entrance and entrance:FindFirstChild("Entry")
+    return part
+end
 
-    local best, bestDistance = nil, math.huge
-    for _, object in ipairs(workspace:GetDescendants()) do
-        if object:IsA("BasePart") then
-            local name = string.lower(object.Name)
-            if name:find("portal", 1, true) and name:find("raid", 1, true) then
-                local distance = target
-                    and (object.Position - target).Magnitude or 0
-                if distance < bestDistance then
-                    best, bestDistance = object, distance
-                end
-            end
-        end
-    end
-    return best
+local function raidExitPortal(world)
+    local portals = workspace:FindFirstChild("RaidPortals")
+    local exit = portals and portals:FindFirstChild("RaidExit" .. tostring(world))
+    local part = exit and exit:FindFirstChild("Entry")
+    return part
 end
 
 local function riftPortal(world)
@@ -1130,6 +1254,60 @@ local function riftPortal(world)
     local folder = map and map:FindFirstChild(cfg.EntranceFolder)
     local visual = folder and folder:FindFirstChild("VacuumRiftVisual")
     return visual and visual:FindFirstChild("FlatRiftCanvas")
+end
+
+-- Salida del rift: solo ahi el servidor acepta "Leave" mientras el portal esta abierto.
+local function riftExitPortal(world)
+    local cfg = RiftConfig.ForWorld and RiftConfig.ForWorld(world)
+    if type(cfg) ~= "table" then
+        return nil
+    end
+    local maps = workspace:FindFirstChild("Rifts Maps")
+    local map = maps and maps:FindFirstChild(cfg.MapName)
+    local visual = map and map:FindFirstChild("RiftExitVisual")
+    return visual and (visual:FindFirstChild("FlatRiftCanvas") or visual)
+end
+
+-- Portal del Trial Chamber en el mundo 1 (mismo nodo que usa TrialClient).
+local function trialPortal()
+    local map = workspace:FindFirstChild("1 Namei Planet Map")
+    local chamber = map and map:FindFirstChild("TrialChamberPortal")
+    local portal = chamber and chamber:FindFirstChild("PortalTrialChamberNamei")
+    if not portal then
+        return nil
+    end
+    return portal:FindFirstChild("IslandGateTrigger", true)
+        or portal:FindFirstChildWhichIsA("BasePart", true)
+end
+
+local function castleState()
+    return ReplicatedStorage:FindFirstChild("CastleEntranceState")
+end
+
+-- El castle se une parandose dentro del anillo mientras corre la cuenta atras.
+-- El cliente solo dibuja el anillo; la entrada la resuelve el servidor cuando
+-- el jugador esta adentro en el momento en que arranca.
+local function castleRingCenter()
+    local state = castleState()
+    local center = state and state:GetAttribute("Center")
+    if typeof(center) == "Vector3" then
+        return center
+    end
+    return nil
+end
+
+local function holdCastleRing()
+    local center = castleRingCenter()
+    local root = LocalPlayer.Character
+        and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if not center or not root then
+        return false
+    end
+    local flat = Vector3.new(root.Position.X - center.X, 0, root.Position.Z - center.Z)
+    if flat.Magnitude > 6 or math.abs(root.Position.Y - center.Y) > 8 then
+        moveTo(center)
+    end
+    return true
 end
 
 local function activeMode()
@@ -1151,6 +1329,23 @@ end
 
 local function markModeJoin()
     bot.lastModeJoin = os.clock()
+end
+
+-- Sin pase de teletransporte, "Travel" solo funciona desde un portal de isla.
+-- travelToMap camina los gates y cede el hilo, asi que se lanza aparte.
+local function modeTravel(world)
+    if not world or bot.modeTravel then
+        return
+    end
+    bot.modeTravel = true
+    bot.modeTravelAt = os.clock()
+    bot.modeTravelWho = debug.traceback("", 2)
+    task.spawn(function()
+        local ok, err = pcall(travelToMap, world)
+        bot.modeTravelOk = ok
+        bot.modeTravelErr = tostring(err)
+        bot.modeTravel = false
+    end)
 end
 
 local function countdownText(seconds)
@@ -1222,7 +1417,337 @@ local function modeTimersText()
         .. " | Castle " .. countdownText(castleAt and castleAt > 0 and castleAt - now or nil)
 end
 
+local function castleStep(now)
+    if not CFG.autoCastle or not CastleAction then
+        return false
+    end
+    local state = castleState()
+    if not state then
+        return false
+    end
+    local starts = tonumber(state:GetAttribute("StartsAt")) or 0
+    if starts <= 0 then
+        if bot.modeHold == "castle" then
+            bot.modeHold = nil
+        end
+        return false
+    end
+    -- StartsAt es el arranque del castle; el anillo corre los 120s previos
+    -- (CastleEntranceConfig.Countdown). Se empieza a los 150s y se suelta 15s
+    -- despues del arranque si el server no metio al jugador.
+    if now < starts - 150 or now > starts + 15 then
+        if bot.modeHold == "castle" then
+            bot.modeHold = nil
+        end
+        return false
+    end
+
+    if currentWorld() ~= CastleEntranceConfig.IslandWorld then
+        modeTravel(CastleEntranceConfig.IslandWorld)
+        bot.modeHold = "castle"
+        bot.modeHoldAt = os.clock()
+        markModeJoin()
+        return true
+    end
+
+    if holdCastleRing() then
+        bot.modeHold = "castle"
+        bot.modeHoldAt = os.clock()
+        return true
+    end
+    return false
+end
+
+local function raidStep(now)
+    if not CFG.autoRaid or not RaidAction then
+        return false
+    end
+    local state = ReplicatedStorage:FindFirstChild("RaidState")
+    if not state or state:GetAttribute("State") ~= "RAID_FORMING" then
+        return false
+    end
+
+    local id = state:GetAttribute("RaidId")
+    local world = state:GetAttribute("World")
+    local closes = tonumber(state:GetAttribute("PortalClosesAt")) or 0
+    if type(id) ~= "string" or id == "" or type(world) ~= "number" or now >= closes then
+        return false
+    end
+    if LocalPlayer:GetAttribute("ActiveRaidId") == id then
+        return false
+    end
+    if bot.raidWindow ~= id then
+        bot.raidWindow = id
+        bot.raidTries = 0
+    end
+    if (bot.raidTries or 0) >= 10 then
+        return false
+    end
+    if os.clock() - (bot.lastRaidTry or 0) < 6 then
+        return false
+    end
+
+    -- Si ya estas en el mundo del raid, el portal usa "Join". Si no, se usa el
+    -- mismo "MenuJoin" que el boton del menu de islas, que no exige estar cerca.
+    local portal = currentWorld() == world and raidPortal(world) or nil
+    local root = LocalPlayer.Character
+        and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if portal and root then
+        local reach = (tonumber(RaidConfig.PortalDistance) or 16) + 4
+        if (root.Position - portal.Position).Magnitude > reach then
+            moveTo(portal.Position)
+        end
+        bot.lastRaidTry = os.clock()
+        bot.raidTries = (bot.raidTries or 0) + 1
+        if fireRemote(RaidAction, "Join", world, id) then
+            markModeJoin()
+            return true
+        end
+        if fireRemote(RaidAction, "MenuJoin", world, id) then
+            markModeJoin()
+            return true
+        end
+        return false
+    end
+
+    if currentWorld() ~= world then
+        bot.raidTries = (bot.raidTries or 0) + 1
+        modeTravel(world)
+        markModeJoin()
+        return true
+    end
+
+    bot.lastRaidTry = os.clock()
+    bot.raidTries = (bot.raidTries or 0) + 1
+    if fireRemote(RaidAction, "MenuJoin", world, id) then
+        markModeJoin()
+        return true
+    end
+    return false
+end
+
+local function riftStep(now)
+    if not CFG.autoRift or not RiftAction then
+        return false
+    end
+    local state = ReplicatedStorage:FindFirstChild("RiftState")
+    if not state or state:GetAttribute("State") ~= "FORMING" then
+        return false
+    end
+
+    local id = state:GetAttribute("RiftId")
+    local world = state:GetAttribute("World")
+    local closes = tonumber(state:GetAttribute("PortalClosesAt")) or 0
+    if type(id) ~= "string" or id == "" or type(world) ~= "number" or now >= closes then
+        return false
+    end
+    if LocalPlayer:GetAttribute("ActiveRiftId") == id then
+        return false
+    end
+    if bot.riftWindow ~= id then
+        bot.riftWindow = id
+        bot.riftTries = 0
+    end
+    if (bot.riftTries or 0) >= 10 then
+        return false
+    end
+    if os.clock() - (bot.lastRiftTry or 0) < 6 then
+        return false
+    end
+
+    if currentWorld() ~= world then
+        bot.lastRiftTry = os.clock()
+        bot.riftTries = (bot.riftTries or 0) + 1
+        modeTravel(world)
+        markModeJoin()
+        return true
+    end
+
+    local portal = riftPortal(world)
+    local root = LocalPlayer.Character
+        and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if not portal or not root then
+        return false
+    end
+    local reach = (tonumber(RiftConfig.PortalDistance) or 16) + 4
+    if (root.Position - portal.Position).Magnitude > reach then
+        moveTo(portal.Position)
+    end
+
+    bot.lastRiftTry = os.clock()
+    bot.riftTries = (bot.riftTries or 0) + 1
+    bot.riftOfferPending = true
+    bot.riftOfferAt = os.clock()
+    -- "Join" es lo que manda el dialogo de confirmacion; el click automatico
+    -- del dialogo queda como respaldo si el servidor pide confirmar.
+    if fireRemote(RiftAction, "Join", id) then
+        markModeJoin()
+        return true
+    end
+    return false
+end
+
+local function trialStep(now)
+    if not CFG.autoTrial or not TrialAction then
+        return false
+    end
+    local state = ReplicatedStorage:FindFirstChild("TrialState")
+    if not state then
+        return false
+    end
+
+    local nextAt = tonumber(state:GetAttribute("NextAt")) or 0
+    local grace = tonumber(TrialConfig.LobbyGraceSeconds) or 60
+
+    if LocalPlayer:GetAttribute("ActiveTrialId")
+        or LocalPlayer:GetAttribute("InTrialLobby") == true then
+        return false
+    end
+
+    -- nextAt cambia cada 30 min; los intentos se reinician con la ventana.
+    if bot.trialWindow ~= nextAt then
+        bot.trialWindow = nextAt
+        bot.trialTries = 0
+    end
+
+    -- Fases: 4 minutos antes se viaja al mundo 1, 45s antes se espera en el
+    -- portal y desde ahi se pide Enter cada 6s hasta que el servidor confirme
+    -- con InTrialLobby / ActiveTrialId (el resultado se cuenta en modeTick).
+    local prep = nextAt - 240
+    local enterFrom = nextAt - 45
+    local enterTo = nextAt + grace
+    if nextAt <= 0 or now > enterTo or now < prep then
+        return false
+    end
+    if (bot.trialTries or 0) >= 6 then
+        return false
+    end
+
+    if currentWorld() ~= 1 then
+        modeTravel(1)
+        markModeJoin()
+        return true
+    end
+
+    local root = LocalPlayer.Character
+        and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    local portal = trialPortal()
+    if portal and root and (root.Position - portal.Position).Magnitude > 8 then
+        moveTo(portal.Position)
+    end
+
+    if now < enterFrom then
+        return true
+    end
+    if os.clock() - (bot.lastTrialTry or 0) < 6 then
+        return false
+    end
+
+    bot.lastTrialTry = os.clock()
+    bot.trialTries = (bot.trialTries or 0) + 1
+    bot.trialReturn = root and root.CFrame or nil
+    bot.trialReturnAt = os.clock()
+    fireRemote(TrialAction, "Enter")
+    return true
+end
+
+-- Salida automatica. Solo el Trial tiene rooms, asi que "Leave at Room" aplica
+-- ahi: cuando el room alcanzado llega al slider, se manda Return. El fin de run
+-- tambien sale solo (Result). El castle cierra con el payload OVER, no con esto.
+local function modeLeaveStep(now)
+    if not CFG.autoModeLeave or not TrialAction then
+        return false
+    end
+
+    local changed = false
+    local inLobby = LocalPlayer:GetAttribute("InTrialLobby") == true
+    local activeId = LocalPlayer:GetAttribute("ActiveTrialId")
+    local room = tonumber(LocalPlayer:GetAttribute("TrialRoom"))
+        or tonumber(bot.trialRoom) or 0
+
+    if bot.trialLeaveFor ~= (activeId or "lobby") then
+        bot.trialLeaveFor = activeId or "lobby"
+        bot.trialLeaveTries = 0
+    end
+
+    local reachRoom = (CFG.leaveAtRoom or 0) > 0
+        and activeId ~= nil
+        and room >= (CFG.leaveAtRoom or 0)
+
+    if reachRoom then
+        bot.trialEnded = false
+        bot.roomLeaveHit = true
+    end
+
+    local wantsLeave = bot.trialEnded == true or reachRoom
+
+    if wantsLeave and os.clock() - (bot.lastTrialLeave or 0) >= 5 then
+        bot.lastTrialLeave = os.clock()
+        bot.trialLeaveTries = (bot.trialLeaveTries or 0) + 1
+        if fireRemote(TrialAction, "Return") then
+            bot.modeLeaves = (bot.modeLeaves or 0) + 1
+            changed = true
+        end
+        if bot.trialLeaveTries >= 4 then
+            bot.trialEnded = false
+            bot.trialLeaveTries = 0
+            bot.trialWasIn = false
+            bot.trialReturn = nil
+            bot.trialReturnAt = 0
+            if reachRoom then
+                CFG.leaveAtRoom = 0
+                bot.roomLeaveHit = false
+            end
+        end
+    elseif not (inLobby or activeId) then
+        bot.trialLeaveTries = 0
+        bot.roomLeaveHit = false
+    end
+
+    return changed
+end
+
 local function modeTick()
+    local now = serverTime()
+
+    local roomAttr = tonumber(LocalPlayer:GetAttribute("TrialRoom"))
+    if roomAttr then
+        bot.trialRoom = roomAttr
+    end
+
+    -- Conteo real: solo cuando el atributo del modo aparece en el cliente.
+    local inside = {
+        castle = LocalPlayer:GetAttribute("ActiveCastleId") ~= nil,
+        raid = LocalPlayer:GetAttribute("ActiveRaidId") ~= nil,
+        rift = LocalPlayer:GetAttribute("ActiveRiftId") ~= nil,
+        trial = LocalPlayer:GetAttribute("ActiveTrialId") ~= nil
+            or LocalPlayer:GetAttribute("InTrialLobby") == true,
+    }
+    for name, active in pairs(inside) do
+        local key = "in_" .. name
+        if active and not bot[key] then
+            bot[name .. "s"] = (bot[name .. "s"] or 0) + 1
+            if name == "castle" then
+                bot.castleAt = os.clock()
+            end
+        end
+        bot[key] = active
+    end
+
+    pcall(modeLeaveStep, now)
+
+    if bot.modeTravel and os.clock() - (bot.modeTravelAt or 0) > 45 then
+        bot.modeTravel = false
+    end
+
+    if bot.modeHold == "castle" then
+        local starts = tonumber(castleState() and castleState():GetAttribute("StartsAt")) or 0
+        if starts <= 0 or now > starts + 15
+            or LocalPlayer:GetAttribute("ActiveCastleId") then
+            bot.modeHold = nil
+        end
+    end
+
     local mode = activeMode()
     if mode then
         if mode == "castle" and CFG.autoCastle and CastleAction then
@@ -1231,96 +1756,24 @@ local function modeTick()
         return
     end
 
-    if bot.summonPhase ~= 0 or questPhase ~= 0 then
+    if bot.fuseBusy or questPhase ~= 0 then
         return
     end
-    if os.clock() - bot.lastModeJoin < 10 then
+    if os.clock() - bot.lastModeJoin < 6 then
         return
     end
 
-    local now = serverTime()
-
-    -- 1. Castle: timed event, rarest, highest priority.
-    if CFG.autoCastle and CastleAction then
-        local state = ReplicatedStorage:FindFirstChild("CastleEntranceState")
-        local starts = state and tonumber(state:GetAttribute("StartsAt")) or 0
-        local center = state and state:GetAttribute("Center")
-        if starts > 0 and now >= starts and typeof(center) == "Vector3" then
-            if currentWorld() ~= CastleEntranceConfig.IslandWorld then
-                sendAction("Travel", CastleEntranceConfig.IslandWorld)
-            end
-            moveTo(center)
-            markModeJoin()
-            return
-        end
+    if castleStep(now) then
+        return
     end
-
-    -- 2. Raid: portal window closes soon.
-    if CFG.autoRaid and RaidAction then
-        local state = ReplicatedStorage:FindFirstChild("RaidState")
-        if state and state:GetAttribute("State") == "RAID_FORMING" then
-            local id = state:GetAttribute("RaidId")
-            local world = state:GetAttribute("World")
-            if id and world and now < (tonumber(state:GetAttribute("PortalClosesAt")) or 0) then
-                if currentWorld() ~= world then
-                    travelToMap(world)
-                    markModeJoin()
-                    return
-                end
-                local portal = raidPortal(world)
-                if portal then
-                    moveTo(portal.Position + Vector3.new(0, 2, 0))
-                end
-                if fireRemote(RaidAction, "Join", world, id) then
-                    bot.raids += 1
-                    markModeJoin()
-                    return
-                end
-            end
-        end
+    if raidStep(now) then
+        return
     end
-
-    -- 3. Rift: same idea, needs local portal travel.
-    if CFG.autoRift and RiftAction then
-        local state = ReplicatedStorage:FindFirstChild("RiftState")
-        if state and state:GetAttribute("State") == "FORMING" then
-            local id = state:GetAttribute("RiftId")
-            local world = state:GetAttribute("World")
-            if id and world and now < (tonumber(state:GetAttribute("PortalClosesAt")) or 0) then
-                local portal = riftPortal(world)
-                if portal then
-                    moveTo(portal.Position)
-                    bot.riftOfferPending = true
-                    bot.riftOfferAt = os.clock()
-                    -- The server sends RiftAction("Offer") on proximity.
-                    -- The listener + autoConfirm click do the real join.
-                    markModeJoin()
-                    return
-                end
-            end
-        end
+    if riftStep(now) then
+        return
     end
-
-    -- 4. Trial: only during its 60s lobby window after LastStartedAt.
-    if CFG.autoTrial and TrialAction and not bot.trialReturn then
-        local state = ReplicatedStorage:FindFirstChild("TrialState")
-        local last = state and tonumber(state:GetAttribute("LastStartedAt")) or 0
-        local grace = tonumber(TrialConfig.LobbyGraceSeconds) or 60
-        if last > 0 and now >= last and now - last < grace then
-            local root = LocalPlayer.Character
-                and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-            if root then
-                bot.trialReturn = root.CFrame
-            end
-            bot.trialWasIn = false
-            if fireRemote(TrialAction, "MenuEnter") then
-                bot.trials += 1
-                bot.trialReturnAt = os.clock()
-                markModeJoin()
-                return
-            end
-            bot.trialReturn = nil
-        end
+    if trialStep(now) then
+        return
     end
 end
 
@@ -1355,31 +1808,78 @@ local function trialReturnStep(now)
 end
 
 if RiftAction and RiftAction.OnClientEvent then
-    RiftAction.OnClientEvent:Connect(function(kind, world, id)
-        if kind ~= "Offer" or not CFG.autoRift then
+    connections[#connections + 1] = RiftAction.OnClientEvent:Connect(function(kind, world, id, serial)
+        if kind == "Offer" and CFG.autoRift then
+            bot.riftOfferPending = true
+            bot.riftOfferAt = os.clock()
             return
         end
-        if bot.riftOfferPending and os.clock() - bot.riftOfferAt >= 10 then
+        if kind == "JoinResult" then
             bot.riftOfferPending = false
+            if world == true then
+                markModeJoin()
+            end
             return
         end
-        if id then
-            bot.rifts += 1
-            bot.riftOfferPending = false
-            markModeJoin()
+        if kind == "OfferLeave" then
+            bot.riftLeaveOffer = { World = world, Id = id }
+        end
+    end)
+end
+
+if TrialAction and TrialAction.OnClientEvent then
+    connections[#connections + 1] = TrialAction.OnClientEvent:Connect(function(kind, payload)
+        if kind == "Result" then
+            bot.trialEnded = true
+            bot.trialLeaveTries = 0
+            bot.lastTrialLeave = 0
+            return
+        end
+        if kind == "Lobby" then
+            bot.trialWasIn = true
+            return
+        end
+        if kind == "State" and type(payload) == "table" then
+            bot.trialWasIn = true
+            bot.trialRoom = payload.Room
+            return
+        end
+        if kind == "Hide" then
+            bot.trialEnded = false
+            bot.trialRoom = nil
         end
     end)
 end
 
 if CastleAction and CastleAction.OnClientEvent then
-    CastleAction.OnClientEvent:Connect(function(kind, payload)
+    connections[#connections + 1] = CastleAction.OnClientEvent:Connect(function(kind, payload)
+        bot.castleAt = os.clock()
+        if kind == "Hide" then
+            bot.modeHold = nil
+            return
+        end
+        if type(payload) ~= "table" then
+            return
+        end
+
+        -- Fin de la run: el cliente muestra "RUN OVER" y espera que aprietes
+        -- "Return to shop". Con auto leave se pide solo.
+        if payload.Phase == "OVER" and payload.Id then
+            if CFG.autoCastle and CFG.autoModeLeave
+                and bot.castleLeftId ~= payload.Id then
+                if fireRemote(CastleAction, "Return", payload.Id) then
+                    bot.castleLeftId = payload.Id
+                    bot.castlesLeft = (bot.castlesLeft or 0) + 1
+                    bot.modeLeaves = (bot.modeLeaves or 0) + 1
+                end
+            end
+            return
+        end
+
         if not CFG.autoCastle then
             return
         end
-        if kind == "Notice" or kind == "Hide" or kind == "TapeDemonRoll" then
-            return
-        end
-        if type(payload) ~= "table" or payload.Phase ~= "CHOOSING" or payload.YourVote then
+        if payload.Phase ~= "CHOOSING" or payload.YourVote then
             return
         end
         if type(payload.Cards) ~= "table" or #payload.Cards == 0 then
@@ -1388,9 +1888,26 @@ if CastleAction and CastleAction.OnClientEvent then
         local card = payload.Cards[1]
         local cardId = type(card) == "table" and card.id or card
         if cardId and fireRemote(CastleAction, "Choose", payload.Id, payload.Serial, cardId) then
-            bot.castles += 1
+            bot.castleCards = (bot.castleCards or 0) + 1
         end
     end)
+end
+
+-- Superficie de prueba para los modos desde consola.
+if type(getgenv) == "function" and getgenv().LUNAR then
+    getgenv().LUNAR.modes = {
+        tick = modeTick,
+        castle = castleStep,
+        raid = raidStep,
+        rift = riftStep,
+        trial = trialStep,
+        leave = modeLeaveStep,
+        trialPortal = trialPortal,
+        riftExitPortal = riftExitPortal,
+        castleRing = castleRingCenter,
+        holdCastleRing = holdCastleRing,
+        travel = travelToMap,
+    }
 end
 
 local function fighterEntries(snapshot)
@@ -1519,18 +2036,6 @@ end
 
 -- El servidor responde (ok, mensaje, data, categoria). Solo "FighterFeed"
 -- confirma un fuse real; el pcall de sendAction no prueba nada.
-local connections = getgenv().LUNAR_CONNS
-if type(connections) ~= "table" then
-    connections = {}
-    if type(getgenv) == "function" then
-        getgenv().LUNAR_CONNS = connections
-    end
-end
-for _, conn in ipairs(connections) do
-    pcall(function() conn:Disconnect() end)
-end
-table.clear(connections)
-
 if Action and GameRemotes:FindFirstChild("ActionResult") then
     local conn = GameRemotes.ActionResult.OnClientEvent:Connect(
         function(ok, message, _data, category)
@@ -1538,6 +2043,10 @@ if Action and GameRemotes:FindFirstChild("ActionResult") then
                 -- Marca de tiempo: el proximo fuse espera un snapshot posterior
                 -- a esta respuesta, para no reenviar UIDs ya consumidos.
                 bot.fuseStamp = tick()
+                bot.fuseAck = true
+                bot.fuseLastOk = ok and true or false
+                bot.fuseDrops = 0
+                bot.fuseBackoff = 0
                 if ok then
                     bot.fuses += 1
                 else
@@ -1549,6 +2058,158 @@ if Action and GameRemotes:FindFirstChild("ActionResult") then
     connections[#connections + 1] = conn
 end
 
+-- El servidor descarta el Fuse mientras hay una tirada de star pendiente: Gacha
+-- y Fuse comparten el mismo canal de acciones. Con el auto-open del juego
+-- corriendo hay una tirada casi siempre, por eso el fuse solo respondia con el
+-- inventario abierto o con el auto-open parado. Se hace lo mismo que a mano:
+-- parar el auto-open (Q), fusionar, y volver a prenderlo.
+local FUSE_WINDOW_LIMIT = 1
+local FUSE_REPLY_TIMEOUT = 4
+local FUSE_WINDOW_COOLDOWN = 4
+
+local function starAutoOpen()
+    return LocalPlayer:GetAttribute("StarDropAutoOpen") == true
+end
+
+local function starBusy()
+    return LocalPlayer:GetAttribute("StarDropInProgress") == true
+end
+
+local function tapAutoOpen()
+    VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Q, false, game)
+    task.wait(0.12)
+    VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Q, false, game)
+end
+
+local function waitUntil(predicate, timeout)
+    local deadline = tick() + timeout
+    while not predicate() and tick() < deadline do
+        task.wait(0.15)
+    end
+    return predicate()
+end
+
+local function pickFusePayload(entries)
+    local target
+    if CFG.fuseTargetUid ~= "" then
+        for _, fighter in ipairs(entries) do
+            if fighter.UID == CFG.fuseTargetUid then
+                target = fighter
+                break
+            end
+        end
+    end
+
+    -- Si el target guardado no sirve (starter, nivel maximo, ya no existe),
+    -- se elige uno valido: equipado primero, luego el de mayor nivel.
+    if not fuseReady(target) then
+        local best, bestScore = nil, -1
+        for _, fighter in ipairs(entries) do
+            if fuseReady(fighter) then
+                local score = (tonumber(fighter.Level) or 0)
+                    + (fighter.Equipped and 1000 or 0)
+                if score > bestScore then
+                    best, bestScore = fighter, score
+                end
+            end
+        end
+        target = best
+        if target then
+            CFG.fuseTargetUid = target.UID
+        end
+    end
+
+    if not target then
+        return nil
+    end
+
+    local pool = {}
+    for _, fighter in ipairs(entries) do
+        if fighter.UID ~= target.UID
+            and not fighter.Equipped and not fighter.Locked
+            and not fighter.Starter and not fighter.Shiny
+            and CFG.fuseRarities[fighter.Rarity] then
+            pool[#pool + 1] = fighter
+        end
+    end
+    table.sort(pool, function(a, b)
+        return (tonumber(a.Damage) or 0) < (tonumber(b.Damage) or 0)
+    end)
+    if #pool == 0 then
+        return nil
+    end
+
+    local materials = {}
+    for index, fighter in ipairs(pool) do
+        if index > FUSE_MATERIAL_LIMIT then break end
+        materials[#materials + 1] = fighter.UID
+    end
+    return target, materials
+end
+
+-- Una ventana de fusion: para los stars, manda hasta FUSE_WINDOW_LIMIT fuses
+-- con respuesta confirmada, y devuelve el auto-open como estaba.
+local function fuseCycle()
+    local stoppedStars = false
+    local okCycle, cycleError = pcall(function()
+        if starAutoOpen() then
+            stoppedStars = true
+            tapAutoOpen()
+            if not waitUntil(function() return not starAutoOpen() end, 2) then
+                error("no se pudo parar el auto-open")
+            end
+            -- La tirada que ya estaba en vuelo tiene que cerrarse antes del Fuse.
+            waitUntil(function() return not starBusy() end, 8)
+        end
+
+        local target, materials = pickFusePayload(fighterEntries(getSnapshot(true)))
+        for attempt = 1, FUSE_WINDOW_LIMIT do
+            if not target or #materials == 0 then
+                bot.fusePool = 0
+                break
+            end
+
+            bot.fusePool = #materials
+            bot.fuseStamp = tick()
+            bot.fuseSentAt = tick()
+            bot.fuseAck = false
+            bot.fuseLastOk = nil
+            sendAction("Fuse", target.UID, materials)
+
+            local replied = waitUntil(function()
+                return bot.fuseAck ~= false
+            end, FUSE_REPLY_TIMEOUT)
+            if not replied then
+                bot.fuseAck = true
+                bot.fuseDrops = (bot.fuseDrops or 0) + 1
+                bot.fuseMessage = "sin respuesta del servidor"
+                break
+            end
+            if not bot.fuseLastOk or attempt == FUSE_WINDOW_LIMIT then
+                break
+            end
+
+            -- Snapshot posterior a la respuesta: los UIDs usados ya no existen.
+            if not waitUntil(function()
+                return snapshotAt > bot.fuseStamp
+            end, 2.5) then
+                break
+            end
+            target, materials = pickFusePayload(fighterEntries(getSnapshot()))
+        end
+    end)
+
+    if stoppedStars and not starAutoOpen() then
+        tapAutoOpen()
+    end
+    if not okCycle then
+        bot.fuseMessage = tostring(cycleError)
+    end
+    -- Si el respaldo dejo un backoff mas largo, ese manda.
+    bot.fuseWaitAt = math.max(bot.fuseWaitAt or 0, tick() + FUSE_WINDOW_COOLDOWN)
+    bot.fuseBusy = false
+end
+
 local function inventoryTick()
     local snapshot = getSnapshot()
     local entries = fighterEntries(snapshot)
@@ -1557,65 +2218,33 @@ local function inventoryTick()
     end
     refreshFighterList(snapshot)
 
-    if CFG.autoFuse and tick() >= (bot.fuseWaitAt or 0)
-        and snapshotAt > (bot.fuseStamp or 0) then
-        local target
-        if CFG.fuseTargetUid ~= "" then
-            for _, fighter in ipairs(entries) do
-                if fighter.UID == CFG.fuseTargetUid then
-                    target = fighter
-                    break
-                end
-            end
-        end
+    -- Respaldo del ciclo: si un fuse quedo sin respuesta y el ciclo no lo cerro,
+    -- se da por descartado y se espera cada vez mas antes de reintentar.
+    if bot.fuseSentAt and bot.fuseAck == false and not bot.fuseBusy
+        and tick() - bot.fuseSentAt > 4 then
+        bot.fuseDrops = (bot.fuseDrops or 0) + 1
+        bot.fuseBackoff = math.min(10 * (2 ^ (bot.fuseDrops - 1)), 60)
+        bot.fuseWaitAt = tick() + bot.fuseBackoff
+        bot.fuseAck = true
+        bot.fuseMessage = "sin respuesta del servidor"
+    end
 
-        -- Si el target guardado no sirve (starter, nivel maximo, ya no existe),
-        -- se elige uno valido: equipado primero, luego el de mayor nivel.
-        if not fuseReady(target) then
-            local best, bestScore = nil, -1
-            for _, fighter in ipairs(entries) do
-                if fuseReady(fighter) then
-                    local score = (tonumber(fighter.Level) or 0)
-                        + (fighter.Equipped and 1000 or 0)
-                    if score > bestScore then
-                        best, bestScore = fighter, score
-                    end
-                end
-            end
-            target = best
-            if target then
-                CFG.fuseTargetUid = target.UID
-            end
-        end
+    -- Se exige un snapshot posterior a la ultima respuesta de fuse, para no
+    -- reenviar UIDs ya consumidos. Si el evento no llega, a los 6 s se reintenta igual.
+    local fuseFresh = snapshotAt > (bot.fuseStamp or 0)
+        or tick() - (bot.fuseStamp or 0) > 6
 
+    if CFG.autoFuse and not bot.fuseBusy and bot.fuseAck ~= false
+        and tick() >= (bot.fuseWaitAt or 0) and fuseFresh then
+        local target, materials = pickFusePayload(entries)
         if target then
-            local pool = {}
-            for _, fighter in ipairs(entries) do
-                if fighter.UID ~= target.UID
-                    and not fighter.Equipped and not fighter.Locked
-                    and not fighter.Starter and not fighter.Shiny
-                    and CFG.fuseRarities[fighter.Rarity] then
-                    pool[#pool + 1] = fighter
-                end
-            end
-            table.sort(pool, function(a, b)
-                return (tonumber(a.Damage) or 0) < (tonumber(b.Damage) or 0)
-            end)
-            if #pool > 0 then
-                local materials = {}
-                for index, fighter in ipairs(pool) do
-                    if index > FUSE_MATERIAL_LIMIT then break end
-                    materials[#materials + 1] = fighter.UID
-                end
-                bot.fusePool = #materials
-                bot.fuseWaitAt = tick() + 2
-                bot.fuseStamp = tick()
-                sendAction("Fuse", target.UID, materials)
-            else
-                -- Sin candidatos no se dispara nada: target existe pero no hay
-                -- materiales desbloqueados de las rarezas marcadas.
-                bot.fusePool = 0
-            end
+            bot.fusePool = #materials
+            bot.fuseBusy = true
+            task.spawn(fuseCycle)
+        else
+            -- Sin candidatos no se dispara nada: target existe pero no hay
+            -- materiales desbloqueados de las rarezas marcadas.
+            bot.fusePool = 0
         end
     end
 
@@ -1861,7 +2490,7 @@ local function step()
     restoreCollectPosition(now)
     trialReturnStep(now)
 
-    if CFG.autoRetreat and not activeMode() then
+    if CFG.autoRetreat and not activeMode() and not bot.modeHold then
         retreatStep(now)
     end
 
@@ -1890,7 +2519,7 @@ local function step()
         end
 
         if model then
-            if CFG.teleportToMobs and not CFG.autoRetreat then
+            if CFG.teleportToMobs and not CFG.autoRetreat and not bot.modeHold then
                 local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
                 local part = model.PrimaryPart or model:FindFirstChild("HumanoidRootPart")
                 if root and part and (root.Position - part.Position).Magnitude > CFG.teleportRange then
@@ -1926,12 +2555,22 @@ local function step()
     end
 
     if CFG.autoQuest and questPhase == 0 and not activeMode()
+        and not bot.modeHold
         and now - bot.lastQuest >= 2 then
         pcall(doQuest)
     end
 
+    -- Con auto fuse activo el summon baja el ritmo y se frena mientras un fuse
+    -- espera respuesta: el servidor comparte el cupo de acciones entre ambos.
+    local summonGap = CFG.summonDelay
+    if CFG.autoFuse then
+        summonGap = math.max(summonGap, 3)
+    end
+
     if CFG.autoSummon and bot.summonPhase == 0 and not activeMode()
-        and now - bot.lastSummon >= CFG.summonDelay then
+        and not bot.fuseBusy
+        and bot.fuseAck ~= false
+        and now - bot.lastSummon >= summonGap then
         doSummon()
     end
 
@@ -2312,10 +2951,7 @@ inventoryFuse:AddDropdown("FuseRarityDropdown", {
     Text = "Fuse rarities",
     Tooltip = "Only these rarities are used as materials for the selected target.",
     Callback = function(v)
-        CFG.fuseRarities = {}
-        for _, rarity in pairs(v or {}) do
-            CFG.fuseRarities[rarity] = true
-        end
+        CFG.fuseRarities = raritySet(v)
     end,
 })
 inventorySell:AddToggle("AutoSellToggle", {
@@ -2329,8 +2965,7 @@ inventorySell:AddDropdown("SellRarityDropdown", {
     Multi = true,
     Text = "Sell rarities",
     Callback = function(v)
-        CFG.sellRarities = {}
-        for _, rarity in pairs(v) do CFG.sellRarities[rarity] = true end
+        CFG.sellRarities = raritySet(v)
     end,
 })
 inventorySell:AddToggle("AutoMilestonesToggle", {
@@ -2392,7 +3027,7 @@ modesLeft:AddToggle("AutoRiftToggle", { Text = "Auto Rift", Default = false, Cal
 modesLeft:AddToggle("AutoTrialToggle", {
     Text = "Auto Trial",
     Default = false,
-    Tooltip = "Only enters during the 60s lobby window. Turning it off returns you to the world.",
+    Tooltip = "Viaja al mundo 1, espera en el portal y entra en la ventana del lobby. Al terminar manda Return.",
     Callback = function(v)
         CFG.autoTrial = v
         if not v and TrialAction
@@ -2405,7 +3040,29 @@ modesLeft:AddToggle("AutoTrialToggle", {
         end
     end,
 })
-modesLeft:AddToggle("AutoCastleToggle", { Text = "Auto Castle", Default = false, Callback = function(v) CFG.autoCastle = v end })
+modesLeft:AddToggle("AutoCastleToggle", {
+    Text = "Auto Castle",
+    Default = false,
+    Tooltip = "Viaja al mundo 5 y se queda dentro del anillo hasta que arranca el castle.",
+    Callback = function(v) CFG.autoCastle = v end,
+})
+modesLeft:AddToggle("AutoModeLeaveToggle", {
+    Text = "Auto Leave Modes",
+    Default = true,
+    Tooltip = "Sale de la sala cuando la run termina (trial: Return; castle: Return al cerrar).",
+    Callback = function(v) CFG.autoModeLeave = v end,
+})
+modesLeft:AddSlider("LeaveAtRoomSlider", {
+    Text = "Leave at Room",
+    Default = 0,
+    Min = 0,
+    Max = 15,
+    Rounding = 0,
+    Tooltip = "0 = nunca. N = manda Return al Trial cuando el room alcanzado llega a N.",
+    Callback = function(value)
+        CFG.leaveAtRoom = math.floor(tonumber(value) or 0)
+    end,
+})
 modesLeft:AddToggle("AutoUnlockToggle", {
     Text = "Auto Unlock Worlds",
     Default = false,
@@ -2726,16 +3383,30 @@ updateStatus = function()
     end
     inventoryStatus:SetText("Equips: " .. bot.equips)
     if modesStatus then
-        modesStatus:SetText("Active: " .. tostring(activeMode() or "-")
+        local modeText = activeMode() or "-"
+        if bot.modeHold then
+            modeText = modeText .. " (" .. tostring(bot.modeHold) .. ")"
+        end
+        modesStatus:SetText("Active: " .. modeText
+            .. (bot.trialRoom and (" R" .. tostring(bot.trialRoom)) or "")
             .. " | Raid: " .. bot.raids .. " | Rift: " .. bot.rifts
             .. " | Trial: " .. bot.trials .. " | Castle: " .. bot.castles
+            .. " | Left: " .. (bot.modeLeaves or 0)
             .. " | Unlock: " .. bot.unlocks)
         if modeTimers then
             modeTimers:SetText("Timers: " .. modeTimersText())
         end
     end
     if inventoryMore then
-        inventoryMore:SetText("Fuse: " .. bot.fuses .. " | Sell: " .. bot.sells
+        local fuseNote = ""
+        if CFG.autoFuse and bot.fuseBusy then
+            fuseNote = " (fusionando)"
+        elseif CFG.autoFuse and (bot.fusePool or 0) == 0 then
+            fuseNote = " (sin materiales)"
+        elseif CFG.autoFuse and (bot.fuseBackoff or 0) > 0 then
+            fuseNote = " (reintento " .. tostring(math.floor(bot.fuseBackoff)) .. "s)"
+        end
+        inventoryMore:SetText("Fuse: " .. bot.fuses .. fuseNote .. " | Sell: " .. bot.sells
             .. " | Upgrades: " .. bot.milestones .. " | Passive: " .. bot.passives)
     end
     if webhookStatus then
