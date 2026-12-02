@@ -108,9 +108,48 @@ local UseInventoryItem = GameRemotes:FindFirstChild("UseInventoryItem")
 local PassiveRerollRemote = GameRemotes:FindFirstChild("PassiveReroll")
 local MountRequest = GameRemotes:FindFirstChild("MountRequest")
 
+-- Traza opcional de remotos de viaje/modo. Se activa con getgenv().LUNAR_TRACE
+-- y escribe en _ab_travel.txt para ver que disparo cada cambio de mapa.
+local TRACED_ACTIONS = {
+    Travel = true, Enter = true, Return = true, Join = true, MenuJoin = true,
+    BuyIsland = true, EnterIslandGate = true, Choose = true, Leave = true,
+}
+
+local function traceAction(remoteName, ...)
+    if not (type(getgenv) == "function" and getgenv().LUNAR_TRACE) then
+        return
+    end
+    local first = select(1, ...)
+    if remoteName == "Action" and not TRACED_ACTIONS[first] then
+        return
+    end
+    local parts = { os.date("%H:%M:%S"), tostring(remoteName) }
+    for i = 1, select("#", ...) do
+        parts[#parts + 1] = tostring(select(i, ...))
+    end
+    local ok, world = pcall(function()
+        return game.Players.LocalPlayer:GetAttribute("CurrentWorld")
+    end)
+    parts[#parts + 1] = "w=" .. tostring(ok and world or "?")
+    local trace = debug.traceback("", 4):gsub("\n%s*", " | ")
+    parts[#parts + 1] = trace:sub(1, 400)
+    local line = table.concat(parts, " ") .. "\n"
+    pcall(function()
+        local old = isfile("_ab_travel.txt") and readfile("_ab_travel.txt") or ""
+        if #old > 40000 then
+            old = old:sub(-20000)
+        end
+        writefile("_ab_travel.txt", old .. line)
+    end)
+end
+
 local function fireRemote(remote, ...)
     if not remote then
         return false
+    end
+    if remote.Name == "TrialAction" or remote.Name == "RaidAction"
+        or remote.Name == "RiftAction" or remote.Name == "CastleAction" then
+        traceAction(remote.Name, ...)
     end
     local args = table.pack(...)
     local ok = pcall(function()
@@ -153,6 +192,9 @@ local function sendWebhookEmbed(title, description, fields, color)
 end
 
 local function sendAction(actionName, a, b, c)
+    if TRACED_ACTIONS[actionName] then
+        traceAction("Action", actionName, a, b, c)
+    end
     local ok = pcall(function()
         if c ~= nil then
             Action:FireServer(actionName, a, b, c)
@@ -1100,13 +1142,45 @@ local function serverWorld()
     return tonumber(snapshot and snapshot.World) or 1
 end
 
+-- El cliente bloquea el cuerpo durante los cambios de mapa (Phase != "Idle") y
+-- durante la carga inicial. Escribir CFrame ahi deja al personaje fuera del
+-- mapa nuevo: el servidor cancela la entrada al modo y te devuelve al spawn.
+-- Todo movimiento del script pasa por este chequeo.
+local function transitionBusy()
+    local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    local gui = playerGui and playerGui:FindFirstChild("IslandTransitionUI")
+    local phase = gui and gui:GetAttribute("Phase")
+    if phase and phase ~= "Idle" then
+        return true
+    end
+    if LocalPlayer:GetAttribute("InitialLoading") == true then
+        return true
+    end
+    if LocalPlayer:GetAttribute("InitialLoadingComplete") == false then
+        return true
+    end
+    if bot.freezeUntil and os.clock() < bot.freezeUntil then
+        return true
+    end
+    return false
+end
+
+-- Tope de desplazamiento por escritura de CFrame. Los mapas viven en coordenadas
+-- distintas dentro del mismo workspace; saltar mas que esto teletransporta al
+-- cliente a otro mapa sin cambiar CurrentWorld y el servidor te devuelve al
+-- spawn. Ningun movimiento del script necesita cruzar ese limite.
+local MAX_STEP = 5000
+
 local function standOn(part)
-    if not part then
+    if not part or transitionBusy() then
         return false
     end
     local root = LocalPlayer.Character
         and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
     if not root then
+        return false
+    end
+    if (part.Position - root.Position).Magnitude > MAX_STEP then
         return false
     end
     return pcall(function()
@@ -1151,13 +1225,32 @@ local function travelOnce(world)
     end
 
     for attempt = 1, 4 do
+        -- Esperar a que el cliente termine cualquier transicion antes de tocar
+        -- CFrame; pararse en el portal a mitad de carga desincroniza el mapa.
+        local waited = 0
+        while transitionBusy() and waited < 20 do
+            waited += 1
+            task.wait(0.5)
+        end
+        if transitionBusy() then
+            return false
+        end
         local part = portalFor(world)
         if part and standOn(part) then
-            task.wait(0.4)
+            -- El servidor valida la distancia con la posicion ya replicada; si el
+            -- primer write no asento, se repite antes de mandar Travel.
+            task.wait(0.5)
+            local root = LocalPlayer.Character
+                and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+            if root and (root.Position - part.Position).Magnitude > 12 then
+                standOn(part)
+                task.wait(0.3)
+            end
             sendAction("Travel", world)
             for _ = 1, 10 do
                 task.wait(0.4)
                 if serverWorld() == world then
+                    bot.freezeUntil = os.clock() + 6
                     return true
                 end
             end
@@ -1169,7 +1262,7 @@ local function travelOnce(world)
     return false
 end
 
-local function travelToMap(target)
+local function travelToMapInner(target)
     target = tonumber(target)
     if not target then
         return false
@@ -1211,6 +1304,23 @@ local function travelToMap(target)
     return serverWorld() == target
 end
 
+-- El farmeo (teleport a mobs, drops, retreat) escribe CFrame cada frame y puede
+-- sacarte del portal justo despues de mandar Travel. travelToMap bloquea el
+-- farmeo mientras corre, sin importar quien lo haya llamado (UI o modo).
+local function travelToMap(target)
+    if bot.travelBusy then
+        return false
+    end
+    bot.travelBusy = true
+    local ok, result = pcall(travelToMapInner, target)
+    bot.travelBusy = false
+    if not ok then
+        bot.travelErr = tostring(result)
+        return false
+    end
+    return result
+end
+
 --------------------------------------------------------------------------------
 -- GAME MODES / INVENTORY / EXTRAS
 --------------------------------------------------------------------------------
@@ -1223,7 +1333,10 @@ end
 local function moveTo(position)
     local char = LocalPlayer.Character
     local root = char and char:FindFirstChild("HumanoidRootPart")
-    if not root or typeof(position) ~= "Vector3" then
+    if not root or typeof(position) ~= "Vector3" or transitionBusy() then
+        return false
+    end
+    if (position - root.Position).Magnitude > MAX_STEP then
         return false
     end
     return pcall(function()
@@ -1300,7 +1413,7 @@ local function holdCastleRing()
     local center = castleRingCenter()
     local root = LocalPlayer.Character
         and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-    if not center or not root then
+    if not center or not root or transitionBusy() then
         return false
     end
     local flat = Vector3.new(root.Position.X - center.X, 0, root.Position.Z - center.Z)
@@ -1331,20 +1444,34 @@ local function markModeJoin()
     bot.lastModeJoin = os.clock()
 end
 
+-- El farmeo se frena mientras hay un modo activo, mientras el bot vuela a uno
+-- y mientras el cliente esta cargando un mapa. Tocar CFrame ahi cancela la
+-- entrada al modo y devuelve al jugador al spawn del mundo anterior.
+local function farmLocked()
+    return activeMode() ~= nil
+        or bot.modeHold ~= nil
+        or bot.modeTravel == true
+        or bot.travelBusy == true
+        or transitionBusy()
+end
+
 -- Sin pase de teletransporte, "Travel" solo funciona desde un portal de isla.
 -- travelToMap camina los gates y cede el hilo, asi que se lanza aparte.
 local function modeTravel(world)
-    if not world or bot.modeTravel then
+    if not world or bot.modeTravelLive then
         return
     end
+    bot.modeTravelLive = true
     bot.modeTravel = true
     bot.modeTravelAt = os.clock()
     bot.modeTravelWho = debug.traceback("", 2)
+    traceAction("modeTravel", world)
     task.spawn(function()
         local ok, err = pcall(travelToMap, world)
         bot.modeTravelOk = ok
         bot.modeTravelErr = tostring(err)
         bot.modeTravel = false
+        bot.modeTravelLive = false
     end)
 end
 
@@ -1443,6 +1570,12 @@ local function castleStep(now)
     end
 
     if currentWorld() ~= CastleEntranceConfig.IslandWorld then
+        -- No arrancar el viaje tarde: llegar a mitad de la ventana deja al
+        -- jugador en transicion justo cuando el server resuelve la entrada.
+        if now > starts - 25 then
+            bot.modeHold = nil
+            return false
+        end
         modeTravel(CastleEntranceConfig.IslandWorld)
         bot.modeHold = "castle"
         bot.modeHoldAt = os.clock()
@@ -1450,12 +1583,10 @@ local function castleStep(now)
         return true
     end
 
-    if holdCastleRing() then
-        bot.modeHold = "castle"
-        bot.modeHoldAt = os.clock()
-        return true
-    end
-    return false
+    holdCastleRing()
+    bot.modeHold = "castle"
+    bot.modeHoldAt = os.clock()
+    return true
 end
 
 local function raidStep(now)
@@ -1617,18 +1748,27 @@ local function trialStep(now)
     local enterFrom = nextAt - 45
     local enterTo = nextAt + grace
     if nextAt <= 0 or now > enterTo or now < prep then
+        if bot.modeHold == "trial" then
+            bot.modeHold = nil
+        end
         return false
     end
     if (bot.trialTries or 0) >= 6 then
         return false
     end
 
+    -- Esperar en el portal requiere que el farmeo suelte el CFrame: si el
+    -- teleport a mobs sigue activo, el jugador sale del portal y Enter se
+    -- rechaza por distancia. modeHold frena el farmeo hasta que el server
+    -- confirme InTrialLobby / ActiveTrialId.
     if currentWorld() ~= 1 then
+        bot.modeHold = "trial"
         modeTravel(1)
         markModeJoin()
         return true
     end
 
+    bot.modeHold = "trial"
     local root = LocalPlayer.Character
         and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
     local portal = trialPortal()
@@ -1710,6 +1850,21 @@ end
 local function modeTick()
     local now = serverTime()
 
+    -- Cambio de mundo = transicion del cliente en curso. Congelar el movimiento
+    -- unos segundos para no escribir CFrame mientras se carga el mapa nuevo.
+    local worldNow = serverWorld()
+    if bot.lastWorldSeen == nil then
+        bot.lastWorldSeen = worldNow
+    elseif bot.lastWorldSeen ~= worldNow then
+        if type(getgenv) == "function" and getgenv().LUNAR_TRACE then
+            traceAction("world", bot.lastWorldSeen, "->", worldNow)
+        end
+        bot.lastWorldSeen = worldNow
+        bot.freezeUntil = os.clock() + 6
+        bot.retreatTarget = nil
+        bot.collectReturn = nil
+    end
+
     local roomAttr = tonumber(LocalPlayer:GetAttribute("TrialRoom"))
     if roomAttr then
         bot.trialRoom = roomAttr
@@ -1729,6 +1884,8 @@ local function modeTick()
             bot[name .. "s"] = (bot[name .. "s"] or 0) + 1
             if name == "castle" then
                 bot.castleAt = os.clock()
+                bot.modeHold = nil
+                bot.freezeUntil = os.clock() + 8
             end
         end
         bot[key] = active
@@ -1736,7 +1893,7 @@ local function modeTick()
 
     pcall(modeLeaveStep, now)
 
-    if bot.modeTravel and os.clock() - (bot.modeTravelAt or 0) > 45 then
+    if bot.modeTravel and os.clock() - (bot.modeTravelAt or 0) > 120 then
         bot.modeTravel = false
     end
 
@@ -1744,6 +1901,16 @@ local function modeTick()
         local starts = tonumber(castleState() and castleState():GetAttribute("StartsAt")) or 0
         if starts <= 0 or now > starts + 15
             or LocalPlayer:GetAttribute("ActiveCastleId") then
+            bot.modeHold = nil
+        end
+    end
+
+    if bot.modeHold == "trial" then
+        local trialState = ReplicatedStorage:FindFirstChild("TrialState")
+        local nextAt = trialState and tonumber(trialState:GetAttribute("NextAt")) or 0
+        if nextAt <= 0 or now > nextAt + 150
+            or LocalPlayer:GetAttribute("ActiveTrialId")
+            or LocalPlayer:GetAttribute("InTrialLobby") == true then
             bot.modeHold = nil
         end
     end
@@ -1790,6 +1957,9 @@ local function trialReturnStep(now)
         return
     end
     if now - bot.trialReturnAt < 8 then
+        return
+    end
+    if transitionBusy() then
         return
     end
 
@@ -2304,7 +2474,7 @@ local function inventoryTick()
                 end
                 local root = LocalPlayer.Character
                     and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-                if root then
+                if root and not transitionBusy() then
                     pcall(function()
                         root.CFrame = CFrame.new(
                             altar.Position + Vector3.new(0, 2, 3))
@@ -2379,7 +2549,7 @@ local function extrasTick()
         end
     end
 
-    if CFG.autoUnlock and not activeMode()
+    if CFG.autoUnlock and not farmLocked()
         and bot.summonPhase == 0 and questPhase == 0 then
         local nextWorld = currentWorld() + 1
         local data = GameConfig.Worlds[nextWorld]
@@ -2401,7 +2571,7 @@ local lastCollect = 0
 
 local function collectDropsStep(now)
     if not CFG.autoCollect or bot.summonPhase ~= 0 or questPhase ~= 0
-        or activeMode() or now - lastCollect < 0.25 then
+        or farmLocked() or now - lastCollect < 0.25 then
         return
     end
 
@@ -2447,7 +2617,8 @@ local function restoreCollectPosition(now)
     if not bot.collectReturn then
         return
     end
-    if activeMode() or confirmationOpen() then
+    if activeMode() or confirmationOpen() or transitionBusy() or bot.travelBusy
+        or bot.modeTravel then
         return
     end
     if now - bot.collectReturnAt < 0.35
@@ -2490,7 +2661,7 @@ local function step()
     restoreCollectPosition(now)
     trialReturnStep(now)
 
-    if CFG.autoRetreat and not activeMode() and not bot.modeHold then
+    if CFG.autoRetreat and not farmLocked() then
         retreatStep(now)
     end
 
@@ -2519,7 +2690,7 @@ local function step()
         end
 
         if model then
-            if CFG.teleportToMobs and not CFG.autoRetreat and not bot.modeHold then
+            if CFG.teleportToMobs and not CFG.autoRetreat and not farmLocked() then
                 local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
                 local part = model.PrimaryPart or model:FindFirstChild("HumanoidRootPart")
                 if root and part and (root.Position - part.Position).Magnitude > CFG.teleportRange then
@@ -2554,8 +2725,7 @@ local function step()
         end
     end
 
-    if CFG.autoQuest and questPhase == 0 and not activeMode()
-        and not bot.modeHold
+    if CFG.autoQuest and questPhase == 0 and not farmLocked()
         and now - bot.lastQuest >= 2 then
         pcall(doQuest)
     end
@@ -2567,7 +2737,7 @@ local function step()
         summonGap = math.max(summonGap, 3)
     end
 
-    if CFG.autoSummon and bot.summonPhase == 0 and not activeMode()
+    if CFG.autoSummon and bot.summonPhase == 0 and not farmLocked()
         and not bot.fuseBusy
         and bot.fuseAck ~= false
         and now - bot.lastSummon >= summonGap then
@@ -2577,6 +2747,10 @@ local function step()
     if CFG.autoEquipBest and now - bot.lastEquip >= 5 then
         bot.lastEquip = now
         doEquipBest()
+    end
+
+    if bot.modeHold == "castle" and not transitionBusy() then
+        holdCastleRing()
     end
 
     if now - bot.lastModes >= 5 then
