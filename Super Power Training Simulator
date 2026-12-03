@@ -1,0 +1,1560 @@
+
+
+local repo = "https://raw.githubusercontent.com/SETHHHX/Zex-Ui-Lib/main/"
+
+local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
+
+-- Icons: the original Lucide repo in Library.lua returns 404, so tabs render
+-- with no icon. Load the maintained fork BEFORE creating any tab.
+if not Library:GetIcon("user") then
+    pcall(function()
+        local source = game:HttpGet("https://raw.githubusercontent.com/notpoiu/lucide-roblox-direct/refs/heads/main/source.lua")
+        local icons = loadstring(source)()
+        if type(icons) == "table" and type(icons.GetAsset) == "function" then
+            Library:SetIconModule(icons)
+        end
+    end)
+end
+
+local ThemeManager = loadstring(game:HttpGet(repo .. "addons/ThemeManager.lua"))()
+local SaveManager = loadstring(game:HttpGet(repo .. "addons/SaveManager.lua"))()
+
+local Options = Library.Options
+local Toggles = Library.Toggles
+
+Library.ForceCheckbox = false
+Library.ShowToggleFrameInKeybinds = true
+
+local Window = Library:CreateWindow({
+    Title = "LUNAR",
+    Subtitle = "Super Power Training Simulator",
+    Footer = "LUNAR",
+    Icon = 99631978572502,
+    NotifySide = "Right",
+    ShowCustomCursor = false,
+    DisableSearch = true,
+    DisableNotificationBell = true,
+    Center = true,
+    AutoShow = true,
+    Closable = true,
+    Minimizable = true,
+
+    MobileToggleIcon = 99631978572502,
+    MobileToggleSize = 54,
+    ShowMobileButtons = true,
+    Snow = true,
+    SnowCount = 28,
+})
+
+local Tabs = {
+    Train = Window:AddTab("Auto Train", "dumbbell"),
+    Farm = Window:AddTab("Auto Farm", "swords"),
+    Misc = Window:AddTab("Misc", "wrench"),
+    ["UI Settings"] = Window:AddTab("UI Settings", "settings"),
+}
+
+-- ============================================================
+-- SERVICES / STATE
+-- ============================================================
+
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+
+local LP = Players.LocalPlayer
+local Remote = RS:WaitForChild("RemoteEvent", 30)
+local Map = workspace:WaitForChild("Map", 30)
+
+local State = {
+    Running = true,
+    Kills = 0,
+    ESP = {},
+    FarmZone = nil,
+    FarmBlocked = false,
+    MultiCurrent = nil,
+    MultiIndex = 0,
+    MultiUntil = 0,
+    OrbitAngle = 0,
+    RetreatUntil = 0,
+    Retreated = false,
+}
+
+getgenv().ZEX_PWT_STATE = State
+
+local function fire(payload)
+    if Remote then
+        pcall(function()
+            Remote:FireServer(payload)
+        end)
+    end
+end
+
+local function notify(title, description, time)
+    pcall(function()
+        Library:Notify({
+            Title = title,
+            Description = description,
+            Time = time or 4,
+        })
+    end)
+end
+
+-- ============================================================
+-- CHARACTER HELPERS
+-- ============================================================
+
+local function getChar()
+    return LP.Character
+end
+
+local function getHum()
+    local ch = getChar()
+    return ch and ch:FindFirstChildOfClass("Humanoid")
+end
+
+local function getRoot()
+    local ch = getChar()
+    return ch and ch:FindFirstChild("HumanoidRootPart")
+end
+
+local function alive()
+    local hum = getHum()
+    return hum ~= nil and hum.Health > 0
+end
+
+local function respawn()
+    fire({ "Respawn" })
+end
+
+local function safeZonePos()
+    local map = workspace:FindFirstChild("Map")
+    local deco = map and map:FindFirstChild("Decorations")
+    local part = deco and deco:FindFirstChild("SafeZoneEffectPart")
+    return part and part.Position or nil
+end
+
+local function teleport(pos)
+    local root = getRoot()
+    if root then
+        pcall(function()
+            root.AssemblyLinearVelocity = Vector3.zero
+            root.CFrame = CFrame.new(pos)
+        end)
+    end
+end
+
+local function equipTool(name)
+    local hum = getHum()
+    local ch = getChar()
+    if not (hum and ch) then
+        return nil
+    end
+    local tool = ch:FindFirstChild(name) or (LP:FindFirstChild("Backpack") and LP.Backpack:FindFirstChild(name))
+    if tool and tool:IsA("Tool") then
+        pcall(function()
+            hum:EquipTool(tool)
+        end)
+        return tool
+    end
+    return nil
+end
+
+local function unequipAll()
+    local hum = getHum()
+    if hum then
+        pcall(function()
+            hum:UnequipTools()
+        end)
+    end
+end
+
+-- ============================================================
+-- STAT READING (labels only, _G.ClientPlrData is not reachable)
+-- ============================================================
+
+local SUFFIX = {
+    K = 1e3, M = 1e6, B = 1e9, T = 1e12,
+    Qa = 1e15, Qi = 1e18, Sx = 1e21, Sp = 1e24,
+    Oc = 1e27, No = 1e30, Dc = 1e33,
+}
+
+local FORMAT = {
+    { 1e33, "Dc" }, { 1e30, "No" }, { 1e27, "Oc" }, { 1e24, "Sp" },
+    { 1e21, "Sx" }, { 1e18, "Qi" }, { 1e15, "Qa" }, { 1e12, "T" },
+    { 1e9, "B" }, { 1e6, "M" }, { 1e3, "K" },
+}
+
+local function parseNum(value)
+    if type(value) == "number" then
+        return value
+    end
+    local text = tostring(value or "")
+    local num, suffix = text:match("([%d%.]+)%s*([%a]*)")
+    if not num then
+        return 0
+    end
+    return (tonumber(num) or 0) * (SUFFIX[suffix] or 1)
+end
+
+local function fmt(num)
+    for _, entry in ipairs(FORMAT) do
+        if num >= entry[1] then
+            return string.format("%.2f%s", num / entry[1], entry[2])
+        end
+    end
+    return tostring(math.floor(num))
+end
+
+local function gui()
+    local pg = LP:FindFirstChild("PlayerGui")
+    return pg and pg:FindFirstChild("ScreenGui")
+end
+
+local function infoFrame()
+    local sg = gui()
+    return sg and sg:FindFirstChild("MenuFrame") and sg.MenuFrame:FindFirstChild("InfoFrame")
+end
+
+local function statLabel(name)
+    local info = infoFrame()
+    local label = info and info:FindFirstChild(name)
+    return label and label.Text or ""
+end
+
+local function statText(name)
+    local raw = statLabel(name)
+    return raw:match(":%s*(.+)$") or raw
+end
+
+local function statValue(name)
+    return parseNum(statText(name))
+end
+
+local function multiplier(stat)
+    local text = statText(stat .. "MultiplierTxt")
+    local num = tonumber(text:gsub("[^%d%.]", ""))
+    return num or 1
+end
+
+local function tokenAmount()
+    local sg = gui()
+    local gem = sg and sg:FindFirstChild("CurrentGemImgBtn")
+    local amount = gem and gem:FindFirstChild("AmountTxtBtn")
+    return amount and parseNum(amount.Text) or 0
+end
+
+-- ============================================================
+-- TRAINING DATA (from server, verified)
+-- ============================================================
+
+local Training = Map and Map:FindFirstChild("Training_Collisions")
+
+local function partPos(group, name)
+    if not Training then
+        return nil
+    end
+    local folder = Training:FindFirstChild(group)
+    local part = folder and folder:FindFirstChild(name)
+    if part and part:IsA("BasePart") then
+        return part.Position
+    end
+    return nil
+end
+
+-- Body Toughness pools: Give per tick, BT requirement, position
+local BT_POOLS = {
+    { id = "Water",      label = "Water · 5x (100 BT)",       give = 5,      req = 100,     part = "Water",            pos = partPos("BodyToughness", "Water") },
+    { id = "FirePart",   label = "Fire Pit · 10x (10K BT)",   give = 10,     req = 1e4,     part = "FirePart",         pos = partPos("BodyToughness", "FirePart") },
+    { id = "IcePart",    label = "Ice Bath · 20x (100K BT)",  give = 20,     req = 1e5,     part = "IcePart",          pos = partPos("BodyToughness", "IcePart") },
+    { id = "TornadoTouchPart", label = "Tornado · 50x (1M BT)", give = 50,   req = 1e6,     part = "TornadoTouchPart", pos = partPos("BodyToughness", "TornadoTouchPart") },
+    { id = "LavaPart",   label = "Volcano · 100x (10M BT)",   give = 100,    req = 1e7,     part = "LavaPart",         pos = partPos("BodyToughness", "LavaPart") },
+    { id = "GreenFirePart", label = "Green Fire · 2,000x (1B BT)", give = 2000, req = 1e9,  part = "GreenFirePart",    pos = partPos("BodyToughness", "GreenFirePart") },
+    { id = "AcidPart",   label = "Acid · 40,000x (100B BT)",  give = 40000,  req = 1e11,    part = "AcidPart",         pos = partPos("BodyToughness", "AcidPart") },
+    { id = "LavaPart2",  label = "Lava 2 · 800,000x (10T BT)", give = 800000, req = 1e13,   part = "LavaPart2",        pos = partPos("BodyToughness", "LavaPart2") },
+}
+
+-- Fist Strength areas: Fist Training tool inside the area
+local FS_AREAS = {
+    { id = "a2", label = "Area 2 · 10x",       give = 10,      req = 0,     part = "TrainingArea_2", pos = partPos("FistStrength", "TrainingArea_2") },
+    { id = "a3", label = "Area 3 · 100x",      give = 100,     req = 0,     part = "TrainingArea_3", pos = partPos("FistStrength", "TrainingArea_3") },
+    { id = "a4", label = "Area 4 · 2,000x",    give = 2000,    req = 1e9,   part = "TrainingArea_4", pos = partPos("FistStrength", "TrainingArea_4") },
+    { id = "a5", label = "Area 5 · 40,000x",   give = 40000,   req = 1e11,  part = "TrainingArea_5", pos = partPos("FistStrength", "TrainingArea_5") },
+    { id = "a6", label = "Area 6 · 800,000x",  give = 800000,  req = 1e13,  part = "TrainingArea_6", pos = partPos("FistStrength", "TrainingArea_6") },
+}
+
+-- Psychic Power areas: Meditate inside the area
+local PP_AREAS = {
+    { id = "anywhere", label = "Anywhere · 1x",        give = 1,        req = 0 },
+    { id = "p3",  label = "Area 3 · 100x",            give = 100,      req = 1e6,   part = "TrainingArea_3", pos = partPos("PsychicPower", "TrainingArea_3") },
+    { id = "p4",  label = "Area 4 · 10,000x",         give = 1e4,      req = 1e9,   part = "TrainingArea_4", pos = partPos("PsychicPower", "TrainingArea_4") },
+    { id = "p5",  label = "Area 5 · 1,000,000x",      give = 1e6,      req = 1e12,  part = "TrainingArea_5", pos = partPos("PsychicPower", "TrainingArea_5") },
+    { id = "p6",  label = "Area 6 · 100,000,000x",    give = 1e8,      req = 1e15,  part = "TrainingArea_6", pos = partPos("PsychicPower", "TrainingArea_6") },
+    { id = "p7",  label = "Area 7 · 2B",              give = 2e9,      req = 1e17,  part = "TrainingArea_7", pos = partPos("PsychicPower", "TrainingArea_7") },
+    { id = "p8",  label = "Area 8 · 40B",             give = 4e10,     req = 1e19,  part = "TrainingArea_8", pos = partPos("PsychicPower", "TrainingArea_8") },
+    { id = "p9",  label = "Area 9 · 800B",            give = 8e11,     req = 1e21,  part = "TrainingArea_9", pos = partPos("PsychicPower", "TrainingArea_9") },
+    { id = "p10", label = "Area 10 · 60T",            give = 6e13,     req = 2.5e23, part = "TrainingArea_10", pos = partPos("PsychicPower", "TrainingArea_10") },
+    { id = "p11", label = "Area 11 · 5Qa",            give = 5e15,     req = 6e25,  part = "TrainingArea_11", pos = partPos("PsychicPower", "TrainingArea_11") },
+    { id = "p12", label = "Area 12 · 400Qa",          give = 4e17,     req = 1.5e28, part = "TrainingArea_12", pos = partPos("PsychicPower", "TrainingArea_12") },
+}
+
+-- Monster zones (Tier / Name / Recommended TP)
+local ZONES = {}
+local ZONE_BY_ID = {}
+
+local spawnsFolder = workspace:WaitForChild("MonsterSpawns", 30)
+if spawnsFolder then
+    for _, folder in ipairs(spawnsFolder:GetChildren()) do
+        local center = folder:FindFirstChild("CenterPart")
+        if center then
+            local bb = center:FindFirstChild("DropRate_BBGUI")
+            local nameLbl = bb and bb:FindFirstChild("Name_Txt")
+            local tierLbl = bb and bb:FindFirstChild("Tier_Txt")
+            local tier = tonumber(tostring(tierLbl and tierLbl.Text or ""):match("%d+")) or tonumber(folder.Name) or 0
+            local zone = {
+                id = folder.Name,
+                name = (nameLbl and nameLbl.Text) or folder.Name,
+                tier = tier,
+                tp = center:GetAttribute("TP") or 0,
+                pos = center.Position,
+            }
+            table.insert(ZONES, zone)
+            ZONE_BY_ID[zone.id] = zone
+        end
+    end
+    table.sort(ZONES, function(a, b)
+        return a.tier < b.tier
+    end)
+end
+
+local function resolveFSArea(choice)
+    local fs = statValue("FSTxt")
+    if choice == "auto" then
+        local best = FS_AREAS[1]
+        for _, area in ipairs(FS_AREAS) do
+            if area.req > 0 and fs >= area.req then
+                best = area
+            end
+        end
+        return best
+    end
+    for _, area in ipairs(FS_AREAS) do
+        if area.id == choice then
+            return area
+        end
+    end
+    return FS_AREAS[1]
+end
+
+local function resolveBTPool(choice)
+    local bt = statValue("BTTxt")
+    if choice == "auto" then
+        local best = BT_POOLS[1]
+        for _, pool in ipairs(BT_POOLS) do
+            if bt >= pool.req then
+                best = pool
+            end
+        end
+        return best
+    end
+    for _, pool in ipairs(BT_POOLS) do
+        if pool.id == choice then
+            return pool
+        end
+    end
+    return BT_POOLS[1]
+end
+
+local function resolvePPArea(choice)
+    local pp = statValue("PPTxt")
+    if choice == "auto" then
+        local best = PP_AREAS[1]
+        for _, area in ipairs(PP_AREAS) do
+            if area.req > 0 and pp >= area.req then
+                best = area
+            end
+        end
+        return best
+    end
+    for _, area in ipairs(PP_AREAS) do
+        if area.id == choice then
+            return area
+        end
+    end
+    return PP_AREAS[1]
+end
+
+-- ============================================================
+-- MONSTER HELPERS
+-- ============================================================
+
+local function monstersFolder()
+    return workspace:FindFirstChild("Monsters")
+end
+
+local function monsterAlive(model)
+    local hum = model and model:FindFirstChildOfClass("Humanoid")
+    return hum ~= nil and hum.Health > 0
+end
+
+local function pickMonsterInZone(referencePos, maxDist)
+    local folder = monstersFolder()
+    local root = getRoot()
+    if not folder then
+        return nil, math.huge
+    end
+    local reference = referencePos or (root and root.Position) or Vector3.zero
+
+    local best, bestDist = nil, maxDist or math.huge
+    for _, model in ipairs(folder:GetChildren()) do
+        local mrp = model:FindFirstChild("HumanoidRootPart")
+        if mrp and monsterAlive(model) then
+            local dist = (mrp.Position - reference).Magnitude
+            if dist < bestDist then
+                best, bestDist = model, dist
+            end
+        end
+    end
+    return best, bestDist
+end
+
+local function zoneOfPosition(pos)
+    local best, bestDist = nil, math.huge
+    for _, zone in ipairs(ZONES) do
+        local dist = (pos - zone.pos).Magnitude
+        if dist < bestDist then
+            best, bestDist = zone, dist
+        end
+    end
+    if best and bestDist <= 400 then
+        return best
+    end
+    return nil
+end
+
+-- ============================================================
+-- UI · AUTO TRAIN
+-- ============================================================
+
+local TrainStats = Tabs.Train:AddGroupbox({
+    Side = "Left",
+    Name = "Live Stats",
+    IconName = "activity",
+})
+
+TrainStats:AddStatGrid("PWTStats", {
+    Columns = 3,
+    Items = {
+        { Value = "—", Text = "Fist Strength" },
+        { Value = "—", Text = "Body Toughness" },
+        { Value = "—", Text = "Psychic Power" },
+        { Value = "—", Text = "Movement Speed" },
+        { Value = "—", Text = "Jump Force" },
+        { Value = "—", Text = "Tokens" },
+    },
+})
+
+TrainStats:AddDivider()
+
+local MultiplierLabel = TrainStats:AddLabel("Multipliers: FS x1 · BT x1 · MS x1 · JF x1 · PP x1")
+
+local MultiGroup = Tabs.Train:AddGroupbox({
+    Side = "Left",
+    Name = "Multi Train",
+    IconName = "repeat",
+})
+
+MultiGroup:AddToggle("MultiTrain", {
+    Text = "Multi Train (all stats)",
+    Tooltip = "Runs one stat at a time, each with its own timer, then loops.\nOverrides the single-stat toggles while active.",
+    Default = false,
+})
+
+MultiGroup:AddLabel("Stats in rotation")
+
+MultiGroup:AddToggle("MultiFS", { Text = "Fist Strength", Default = true })
+MultiGroup:AddToggle("MultiBT", { Text = "Body Toughness", Default = true })
+MultiGroup:AddToggle("MultiPP", { Text = "Psychic Power", Default = true })
+MultiGroup:AddToggle("MultiMS", { Text = "Movement Speed (AFK pad)", Default = true })
+MultiGroup:AddToggle("MultiJF", { Text = "Jump Force (AFK pad)", Default = true })
+
+MultiGroup:AddSlider("MultiFSDur", {
+    Text = "FS duration",
+    Default = 30, Min = 10, Max = 120, Rounding = 0, Suffix = "s",
+})
+
+MultiGroup:AddSlider("MultiBTDur", {
+    Text = "BT duration",
+    Default = 30, Min = 10, Max = 120, Rounding = 0, Suffix = "s",
+})
+
+MultiGroup:AddSlider("MultiPPDur", {
+    Text = "PP duration",
+    Default = 30, Min = 10, Max = 120, Rounding = 0, Suffix = "s",
+})
+
+MultiGroup:AddSlider("MultiMSDur", {
+    Text = "MS duration",
+    Default = 30, Min = 10, Max = 120, Rounding = 0, Suffix = "s",
+})
+
+MultiGroup:AddSlider("MultiJFDur", {
+    Text = "JF duration",
+    Default = 30, Min = 10, Max = 120, Rounding = 0, Suffix = "s",
+})
+
+local MultiStatusLabel = MultiGroup:AddLabel("Multi: idle")
+
+local TrainControls = Tabs.Train:AddGroupbox({
+    Side = "Right",
+    Name = "Auto Training",
+    IconName = "dumbbell",
+})
+
+TrainControls:AddToggle("AutoTrainFS", {
+    Text = "Auto Train Fist Strength",
+    Tooltip = "Teleports to the selected area and cycles Fist Training.\nArea 3+ needs MainQuest 10 to pay out.",
+    Default = false,
+})
+
+TrainControls:AddDropdown("FSArea", {
+    Values = {
+        auto = "Auto (best unlocked)",
+        a2 = "Area 2 · 10x",
+        a3 = "Area 3 · 100x",
+        a4 = "Area 4 · 2,000x",
+        a5 = "Area 5 · 40,000x",
+        a6 = "Area 6 · 800,000x",
+    },
+    Default = "auto",
+    Text = "FS Training Area",
+})
+
+TrainControls:AddSlider("FSDelay", {
+    Text = "FS activation delay",
+    Default = 0.45,
+    Min = 0.2,
+    Max = 1.5,
+    Rounding = 2,
+    Suffix = "s",
+})
+
+TrainControls:AddDivider()
+
+TrainControls:AddToggle("AutoTrainBT", {
+    Text = "Auto Train Body Toughness",
+    Tooltip = "Stands in the selected pool. Retries when low HP.",
+    Default = false,
+})
+
+TrainControls:AddDropdown("BTPool", {
+    Values = {
+        auto = "Auto (highest survivable)",
+        Water = "Water · 5x",
+        FirePart = "Fire Pit · 10x",
+        IcePart = "Ice Bath · 20x",
+        TornadoTouchPart = "Tornado · 50x",
+        LavaPart = "Volcano · 100x",
+        GreenFirePart = "Green Fire · 2,000x",
+        AcidPart = "Acid · 40,000x",
+        LavaPart2 = "Lava 2 · 800,000x",
+    },
+    Default = "auto",
+    Text = "BT Pool",
+})
+
+TrainControls:AddDivider()
+
+TrainControls:AddToggle("AutoTrainPP", {
+    Text = "Auto Train Psychic Power",
+    Default = false,
+})
+
+TrainControls:AddDropdown("PPArea", {
+    Values = {
+        auto = "Auto (best unlocked)",
+        anywhere = "Anywhere · 1x",
+        p3 = "Area 3 · 100x",
+        p4 = "Area 4 · 10,000x",
+        p5 = "Area 5 · 1,000,000x",
+        p6 = "Area 6 · 100,000,000x",
+        p7 = "Area 7 · 2B",
+        p8 = "Area 8 · 40B",
+        p9 = "Area 9 · 800B",
+        p10 = "Area 10 · 60T",
+        p11 = "Area 11 · 5Qa",
+        p12 = "Area 12 · 400Qa",
+    },
+    Default = "auto",
+    Text = "PP Training Area",
+})
+
+TrainControls:AddDivider()
+
+TrainControls:AddToggle("AutoMS", {
+    Text = "AFK Movement Speed",
+    Tooltip = "Stands on the AFK_MS pad (~5.3 MS/s measured).",
+    Default = false,
+})
+
+TrainControls:AddToggle("AutoJF", {
+    Text = "AFK Jump Force",
+    Tooltip = "Stands on the AFK_JS pad (~8 JF/s measured).",
+    Default = false,
+})
+
+TrainControls:AddDivider()
+
+TrainControls:AddToggle("AutoUpgrade", {
+    Text = "Auto Upgrade Multipliers",
+    Tooltip = "Fires StatMultiplier for the selected stats when tokens allow it.",
+    Default = false,
+})
+
+TrainControls:AddDropdown("UpgradeStats", {
+    Values = { FS = "Fist Strength", BT = "Body Toughness", MS = "Movement Speed", JF = "Jump Force", PP = "Psychic Power" },
+    Default = 1,
+    Multi = true,
+    Text = "Stats to upgrade",
+})
+
+-- ============================================================
+-- UI · AUTO FARM
+-- ============================================================
+
+local FarmInfo = Tabs.Farm:AddGroupbox({
+    Side = "Left",
+    Name = "Farm Status",
+    IconName = "target",
+})
+
+local KillLabel = FarmInfo:AddLabel("Kills this session: 0")
+local FarmStatusLabel = FarmInfo:AddLabel("Target: —")
+
+FarmInfo:AddButton({
+    Text = "Reset kill counter",
+    Func = function()
+        State.Kills = 0
+        pcall(function()
+            KillLabel:SetText("Kills this session: 0")
+        end)
+    end,
+})
+
+FarmInfo:AddLabel("Monster health is server-side only. Kills count when the model disappears after a punch.")
+
+local FarmControls = Tabs.Farm:AddGroupbox({
+    Side = "Right",
+    Name = "Auto Farm",
+    IconName = "swords",
+})
+
+FarmControls:AddToggle("AutoKill", {
+    Text = "Auto Kill",
+    Tooltip = "Teleports to a monster, punches it, repeats.",
+    Default = false,
+})
+
+FarmControls:AddDropdown("EnemyZone", {
+    Values = (function()
+        local values = { nearest = "Nearest monster" }
+        for _, zone in ipairs(ZONES) do
+            values[zone.id] = string.format("T%d · %s", zone.tier, zone.name)
+        end
+        return values
+    end)(),
+    Default = "nearest",
+    Searchable = true,
+    Text = "Enemy type",
+    Tooltip = "Pick the NPC tier to farm, or hunt the nearest one.",
+})
+
+FarmControls:AddSlider("FarmDelay", {
+    Text = "Attack delay",
+    Default = 0.55,
+    Min = 0.3,
+    Max = 1.5,
+    Rounding = 2,
+    Suffix = "s",
+})
+
+FarmControls:AddSlider("MinHealth", {
+    Text = "Retreat below HP %",
+    Default = 60,
+    Min = 10,
+    Max = 90,
+    Rounding = 0,
+    Suffix = "%",
+})
+
+FarmControls:AddToggle("AutoRespawn", {
+    Text = "Auto Respawn",
+    Default = true,
+})
+
+FarmControls:AddToggle("SmartFarm", {
+    Text = "Smart zone filter",
+    Tooltip = "Skips zones whose recommended TP is far above yours (they are IMPOSSIBLE to kill).",
+    Default = true,
+})
+
+FarmControls:AddToggle("MonsterESP", {
+    Text = "Monster ESP",
+    Tooltip = "Name, tier and distance over every monster.",
+    Default = false,
+})
+
+FarmControls:AddDivider()
+
+FarmControls:AddToggle("AntiKill", {
+    Text = "Anti-Kill (hover)",
+    Tooltip = "Attacks from above so monsters cannot reach you with melee.",
+    Default = true,
+})
+
+FarmControls:AddSlider("HoverHeight", {
+    Text = "Hover height",
+    Default = 10,
+    Min = 4,
+    Max = 30,
+    Rounding = 0,
+})
+
+FarmControls:AddSlider("OrbitRadius", {
+    Text = "Orbit radius",
+    Default = 5,
+    Min = 2,
+    Max = 12,
+    Rounding = 0,
+})
+
+FarmControls:AddToggle("OrbitJitter", {
+    Text = "Orbit jitter (dodge projectiles)",
+    Default = true,
+})
+
+FarmControls:AddToggle("RetreatLowHP", {
+    Text = "Retreat to water on low HP",
+    Default = true,
+})
+
+-- ============================================================
+-- UI · MISC
+-- ============================================================
+
+local MiscNPCs = Tabs.Misc:AddGroupbox({
+    Side = "Left",
+    Name = "NPC Teleports",
+    IconName = "map-pin",
+})
+
+local function npcButton(label, npcName)
+    MiscNPCs:AddButton({
+        Text = label,
+        Func = function()
+            local map = workspace:FindFirstChild("Map")
+            local quest = map and map:FindFirstChild("QuestNPC")
+            local npc = quest and quest:FindFirstChild(npcName)
+            if npc then
+                local pos = npc:GetPivot().Position + Vector3.new(0, 4, 6)
+                teleport(pos)
+                notify("Teleport", "Moved to " .. npcName, 2)
+            else
+                notify("Teleport", "NPC not found: " .. npcName, 3)
+            end
+        end,
+    })
+end
+
+npcButton("Sathopian (quests)", "Sathopian")
+npcButton("ShopKeeper", "ShopKeeper")
+npcButton("Shard Collector", "Shard Collector")
+
+local MiscUtils = Tabs.Misc:AddGroupbox({
+    Side = "Right",
+    Name = "Utilities",
+    IconName = "wrench",
+})
+
+MiscUtils:AddToggle("AntiAFK", {
+    Text = "Anti AFK",
+    Default = true,
+})
+
+MiscUtils:AddButton({
+    Text = "Respawn now",
+    Func = function()
+        respawn()
+    end,
+})
+
+MiscUtils:AddButton({
+    Text = "Rejoin server",
+    Func = function()
+        fire({ "Rejoin_Request" })
+    end,
+})
+
+MiscUtils:AddLabel("Hotkey: K toggles Auto Kill")
+    :AddKeyPicker("AutoKillKey", {
+        Default = "K",
+        Mode = "Toggle",
+        Text = "Auto Kill",
+    })
+
+MiscUtils:AddDivider()
+
+MiscUtils:AddLabel(
+    "Verified in this place:\n" ..
+    "· Monster health is server-side; only model removal counts as a kill.\n" ..
+    "· Monster damage is lethal in one hit at ground level.\n" ..
+    "· MS/JF only train on the AFK pads."
+)
+
+-- ============================================================
+-- LOGIC · AUTO TRAIN (shared actions)
+-- ============================================================
+
+local function multiRunning()
+    return Toggles.MultiTrain and Toggles.MultiTrain.Value
+end
+
+local function farmActive()
+    return Toggles.AutoKill and Toggles.AutoKill.Value
+end
+
+local function actionFS()
+    if not alive() then
+        return
+    end
+    local area = resolveFSArea(Options.FSArea.Value)
+    if not area or not area.pos then
+        return
+    end
+    local root = getRoot()
+    if not root then
+        return
+    end
+    if (root.Position - area.pos).Magnitude > 18 then
+        teleport(area.pos + Vector3.new(0, 5, 0))
+        task.wait(0.3)
+    end
+    local tool = equipTool("Fist Training")
+    if tool then
+        pcall(function()
+            tool:Activate()
+        end)
+    end
+end
+
+local function actionBT()
+    local hum, root = getHum(), getRoot()
+    if not (hum and root) or hum.Health <= 0 then
+        return
+    end
+    local water = resolveBTPool("Water")
+    if hum.Health < hum.MaxHealth * 0.5 then
+        if water and water.pos then
+            teleport(water.pos + Vector3.new(0, 3, 0))
+        end
+        return
+    end
+    local pool = resolveBTPool(Options.BTPool.Value)
+    if not pool or not pool.pos then
+        return
+    end
+    if (root.Position - pool.pos).Magnitude > 8 then
+        teleport(pool.pos + Vector3.new(0, 3, 0))
+    end
+end
+
+local function actionPP()
+    if not alive() then
+        return
+    end
+    local area = resolvePPArea(Options.PPArea.Value)
+    if area and area.pos then
+        local root = getRoot()
+        if root and (root.Position - area.pos).Magnitude > 18 then
+            teleport(area.pos + Vector3.new(0, 4, 0))
+            task.wait(0.3)
+        end
+    end
+    equipTool("Meditate")
+end
+
+local function padPos(folderName)
+    local folder = Map and Map:FindFirstChild(folderName)
+    local part = folder and folder:GetChildren()[1]
+    return part and part.Position or nil
+end
+
+local function actionMS()
+    if not alive() then
+        return
+    end
+    local pos = padPos("AFK_MS")
+    local root = getRoot()
+    if pos and root and (root.Position - pos).Magnitude > 10 then
+        teleport(pos + Vector3.new(0, 3, 0))
+    end
+end
+
+local function actionJF()
+    if not alive() then
+        return
+    end
+    local pos = padPos("AFK_JS")
+    local root = getRoot()
+    if pos and root and (root.Position - pos).Magnitude > 10 then
+        teleport(pos + Vector3.new(0, 3, 0))
+    end
+end
+
+local MULTI_STATS = {
+    { id = "FS", label = "Fist Strength", toggle = "MultiFS", slider = "MultiFSDur", action = actionFS },
+    { id = "BT", label = "Body Toughness", toggle = "MultiBT", slider = "MultiBTDur", action = actionBT },
+    { id = "PP", label = "Psychic Power", toggle = "MultiPP", slider = "MultiPPDur", action = actionPP },
+    { id = "MS", label = "Movement Speed", toggle = "MultiMS", slider = "MultiMSDur", action = actionMS },
+    { id = "JF", label = "Jump Force", toggle = "MultiJF", slider = "MultiJFDur", action = actionJF },
+}
+
+task.spawn(function()
+    while State.Running do
+        if not multiRunning() then
+            State.MultiCurrent = nil
+            State.MultiUntil = 0
+            pcall(function()
+                MultiStatusLabel:SetText("Multi: idle")
+            end)
+            task.wait(0.5)
+        elseif farmActive() then
+            pcall(function()
+                MultiStatusLabel:SetText("Multi: paused · Auto Kill active")
+            end)
+            task.wait(0.5)
+        else
+            local list = {}
+            for _, entry in ipairs(MULTI_STATS) do
+                local toggle = Toggles[entry.toggle]
+                if toggle and toggle.Value then
+                    table.insert(list, entry)
+                end
+            end
+
+            if #list == 0 then
+                pcall(function()
+                    MultiStatusLabel:SetText("Multi: no stats selected")
+                end)
+                task.wait(0.5)
+            else
+                local now = os.clock()
+                local current = State.MultiCurrent
+                local stillValid = false
+                if current then
+                    for _, entry in ipairs(list) do
+                        if entry.id == current.id then
+                            stillValid = true
+                            break
+                        end
+                    end
+                end
+
+                if not stillValid or now >= (State.MultiUntil or 0) then
+                    State.MultiIndex = (State.MultiIndex or 0) % #list + 1
+                    State.MultiCurrent = list[State.MultiIndex]
+                    local duration = tonumber(Options[State.MultiCurrent.slider].Value) or 30
+                    State.MultiUntil = now + duration
+                    unequipAll()
+                    task.wait(0.2)
+                end
+
+                local entry = State.MultiCurrent
+                pcall(entry.action)
+
+                pcall(function()
+                    MultiStatusLabel:SetText(string.format(
+                        "Multi: %s · %ds left",
+                        entry.label,
+                        math.max(0, math.floor((State.MultiUntil or 0) - os.clock()))
+                    ))
+                end)
+
+                task.wait(0.35)
+            end
+        end
+    end
+end)
+
+task.spawn(function()
+    while State.Running do
+        local enabled = Toggles.AutoTrainFS and Toggles.AutoTrainFS.Value
+        if not enabled or multiRunning() or farmActive() then
+            task.wait(0.4)
+        else
+            pcall(actionFS)
+            task.wait(tonumber(Options.FSDelay.Value) or 0.45)
+        end
+    end
+end)
+
+task.spawn(function()
+    while State.Running do
+        local enabled = Toggles.AutoTrainBT and Toggles.AutoTrainBT.Value
+        if not enabled or multiRunning() or farmActive() then
+            task.wait(0.5)
+        else
+            pcall(actionBT)
+            task.wait(0.6)
+        end
+    end
+end)
+
+task.spawn(function()
+    while State.Running do
+        local enabled = Toggles.AutoTrainPP and Toggles.AutoTrainPP.Value
+        if not enabled or multiRunning() or farmActive() then
+            task.wait(0.5)
+        else
+            pcall(actionPP)
+            task.wait(1)
+        end
+    end
+end)
+
+task.spawn(function()
+    while State.Running do
+        local enabled = Toggles.AutoMS and Toggles.AutoMS.Value
+        if enabled and not multiRunning() and not farmActive() then
+            pcall(actionMS)
+        end
+        task.wait(1)
+    end
+end)
+
+task.spawn(function()
+    while State.Running do
+        local enabled = Toggles.AutoJF and Toggles.AutoJF.Value
+        if enabled and not multiRunning() and not farmActive() then
+            pcall(actionJF)
+        end
+        task.wait(1)
+    end
+end)
+
+task.spawn(function()
+    while State.Running do
+        local enabled = Toggles.AutoUpgrade and Toggles.AutoUpgrade.Value
+        if enabled then
+            pcall(function()
+                local selected = Options.UpgradeStats.Value
+                if type(selected) == "table" then
+                    for stat, on in pairs(selected) do
+                        if on then
+                            fire({ "StatMultiplier", stat })
+                        end
+                    end
+                end
+            end)
+            task.wait(2.5)
+        else
+            task.wait(1)
+        end
+    end
+end)
+
+-- ============================================================
+-- LOGIC · AUTO FARM + ESP
+-- ============================================================
+
+-- Hover lock: keeps the character above the target every 30 ms so the
+-- punch animation cannot drag it into melee range.
+task.spawn(function()
+    while State.Running do
+        local active = Toggles.AutoKill and Toggles.AutoKill.Value
+            and Toggles.AntiKill and Toggles.AntiKill.Value
+        local target = State.FarmTarget
+
+        if not active or not target or not target.Parent then
+            task.wait(0.1)
+        else
+            pcall(function()
+                local mrp = target:FindFirstChild("HumanoidRootPart")
+                local mhum = target:FindFirstChildOfClass("Humanoid")
+                local root = getRoot()
+                if not (mrp and root) or not (mhum and mhum.Health > 0) then
+                    return
+                end
+                local hum = getHum()
+                if not hum or hum.Health <= 0 then
+                    return
+                end
+
+                local height = tonumber(Options.HoverHeight.Value) or 10
+                local radius = tonumber(Options.OrbitRadius.Value) or 5
+                local jitter = Toggles.OrbitJitter and Toggles.OrbitJitter.Value
+
+                if jitter then
+                    State.OrbitAngle = (State.OrbitAngle or 0) + (math.random() * 0.45 + 0.18)
+                else
+                    State.OrbitAngle = (State.OrbitAngle or 0) + 0.14
+                end
+
+                local angle = State.OrbitAngle
+                local orbitRadius = jitter and (radius * (0.8 + math.random() * 0.4)) or radius
+                local dest = mrp.Position + Vector3.new(
+                    math.cos(angle) * orbitRadius,
+                    height,
+                    math.sin(angle) * orbitRadius
+                )
+
+                root.AssemblyLinearVelocity = Vector3.zero
+                root.CFrame = CFrame.lookAt(dest, mrp.Position)
+            end)
+            task.wait(0.03)
+        end
+    end
+end)
+
+task.spawn(function()
+    local side = 1
+    while State.Running do
+        local enabled = Toggles.AutoKill and Toggles.AutoKill.Value
+        if not enabled then
+            task.wait(0.3)
+        else
+            pcall(function()
+                local hum = getHum()
+                if not hum or hum.Health <= 0 then
+                    if Toggles.AutoRespawn and Toggles.AutoRespawn.Value then
+                        respawn()
+                    end
+                    return
+                end
+
+                local minPct = tonumber(Options.MinHealth.Value) or 60
+                local lowHP = hum.Health < hum.MaxHealth * (minPct / 100)
+                if not lowHP then
+                    State.Retreated = false
+                    State.RetreatUntil = 0
+                end
+
+                if lowHP then
+                    State.FarmTarget = nil
+                    if Toggles.RetreatLowHP and Toggles.RetreatLowHP.Value then
+                        local safe = safeZonePos()
+                        if safe then
+                            teleport(safe + Vector3.new(0, 6, 0))
+                        end
+                    end
+                    if Toggles.AutoRespawn and Toggles.AutoRespawn.Value then
+                        task.wait(0.6)
+                        respawn()
+                    end
+                    State.Retreated = false
+                    State.RetreatUntil = 0
+                    task.wait(1)
+                    return
+                end
+
+                local root = getRoot()
+                if not root then
+                    return
+                end
+
+                local choice = Options.EnemyZone.Value
+                local zone = choice ~= "nearest" and ZONE_BY_ID[choice] or nil
+
+                if not zone then
+                    local near = pickMonsterInZone(root.Position, 250)
+                    if near then
+                        local nearRoot = near:FindFirstChild("HumanoidRootPart")
+                        zone = nearRoot and zoneOfPosition(nearRoot.Position) or nil
+                    end
+                end
+
+                if not zone then
+                    zone = ZONES[1]
+                end
+
+                if not zone then
+                    return
+                end
+
+                State.FarmZone = zone
+
+                local myTP = statValue("FSTxt") + statValue("BTTxt") + statValue("PPTxt")
+                if Toggles.SmartFarm and Toggles.SmartFarm.Value and zone.tp > 0 and myTP < zone.tp * 0.5 then
+                    State.FarmBlocked = true
+                    State.FarmTarget = nil
+                    return
+                end
+                State.FarmBlocked = false
+
+                local antiKill = Toggles.AntiKill and Toggles.AntiKill.Value
+                local target = pickMonsterInZone(zone.pos, 260)
+
+                if antiKill then
+                    if not target then
+                        State.FarmTarget = nil
+                        if (root.Position - zone.pos).Magnitude > 140 then
+                            teleport(zone.pos + Vector3.new(0, 60, 0))
+                        end
+                        task.wait(0.5)
+                        return
+                    end
+
+                    local mrp = target:FindFirstChild("HumanoidRootPart")
+                    if not mrp then
+                        return
+                    end
+
+                    State.FarmTarget = target
+
+                    local height = tonumber(Options.HoverHeight.Value) or 10
+                    local radius = tonumber(Options.OrbitRadius.Value) or 5
+                    State.OrbitAngle = (State.OrbitAngle or 0) + 0.8
+                    local angle = State.OrbitAngle
+                    local dest = mrp.Position + Vector3.new(
+                        math.cos(angle) * radius,
+                        height,
+                        math.sin(angle) * radius
+                    )
+
+                    pcall(function()
+                        root.AssemblyLinearVelocity = Vector3.zero
+                    end)
+                    root.CFrame = CFrame.lookAt(dest, mrp.Position)
+                    task.wait(0.05)
+                else
+                    if (root.Position - zone.pos).Magnitude > 140 then
+                        teleport(zone.pos + Vector3.new(0, 6, 0))
+                        task.wait(0.6)
+                        root = getRoot()
+                        if not root then
+                            return
+                        end
+                    end
+
+                    if not target then
+                        State.FarmTarget = nil
+                        task.wait(0.7)
+                        return
+                    end
+
+                    local mrp = target:FindFirstChild("HumanoidRootPart")
+                    if not mrp then
+                        return
+                    end
+
+                    State.FarmTarget = target
+
+                    local offset = root.Position - mrp.Position
+                    if offset.Magnitude < 0.1 then
+                        offset = Vector3.new(0, 0, 1)
+                    end
+                    root.CFrame = CFrame.lookAt(mrp.Position + offset.Unit * 4, mrp.Position)
+                end
+
+                task.wait(0.08)
+
+                fire({ "Skill_Punch", side > 0 and "Left" or "Right" })
+                side = -side
+
+                task.wait(0.3)
+                if target.Parent == nil then
+                    State.Kills = State.Kills + 1
+                    State.FarmTarget = nil
+                end
+            end)
+            task.wait(tonumber(Options.FarmDelay.Value) or 0.55)
+        end
+    end
+end)
+
+task.spawn(function()
+    while State.Running do
+        local enabled = Toggles.MonsterESP and Toggles.MonsterESP.Value
+        local folder = monstersFolder()
+        local root = getRoot()
+
+        local aliveModels = {}
+        if folder and enabled and root then
+            for _, model in ipairs(folder:GetChildren()) do
+                local head = model:FindFirstChild("Head")
+                if head and monsterAlive(model) then
+                    aliveModels[model] = true
+                    local label = State.ESP[model]
+                    if not label or not label.Parent then
+                        local bb = Instance.new("BillboardGui")
+                        bb.Name = "ZEX_ESP"
+                        bb.Size = UDim2.fromOffset(170, 26)
+                        bb.StudsOffset = Vector3.new(0, 2.6, 0)
+                        bb.AlwaysOnTop = true
+                        bb.Adornee = head
+
+                        label = Instance.new("TextLabel")
+                        label.BackgroundTransparency = 1
+                        label.Size = UDim2.fromScale(1, 1)
+                        label.Font = Enum.Font.GothamBold
+                        label.TextScaled = true
+                        label.TextColor3 = Color3.fromRGB(255, 84, 84)
+                        label.TextStrokeTransparency = 0.5
+                        label.Text = ""
+                        label.Parent = bb
+                        bb.Parent = head
+
+                        State.ESP[model] = label
+                    end
+                    local mrp = model:FindFirstChild("HumanoidRootPart")
+                    local dist = mrp and math.floor((mrp.Position - root.Position).Magnitude) or 0
+                    local zone = mrp and zoneOfPosition(mrp.Position) or nil
+                    local tag = zone and string.format("T%d %s", zone.tier, zone.name) or "NPC"
+                    label.Text = string.format("%s · %dm", tag, dist)
+                end
+            end
+        end
+
+        for model, label in pairs(State.ESP) do
+            if not aliveModels[model] then
+                if label and label.Parent then
+                    label.Parent:Destroy()
+                end
+                State.ESP[model] = nil
+            end
+        end
+
+        task.wait(enabled and 0.35 or 0.8)
+    end
+end)
+
+task.spawn(function()
+    while State.Running do
+        pcall(function()
+            local fs = statValue("FSTxt")
+            local bt = statValue("BTTxt")
+            local pp = statValue("PPTxt")
+            local ms = statValue("MSTxt")
+            local jf = statValue("JFTxt")
+            local tokens = tokenAmount()
+
+            Library.Labels.PWTStats:SetValue("Fist Strength", fmt(fs))
+            Library.Labels.PWTStats:SetValue("Body Toughness", fmt(bt))
+            Library.Labels.PWTStats:SetValue("Psychic Power", fmt(pp))
+            Library.Labels.PWTStats:SetValue("Movement Speed", fmt(ms))
+            Library.Labels.PWTStats:SetValue("Jump Force", fmt(jf))
+            Library.Labels.PWTStats:SetValue("Tokens", fmt(tokens))
+
+            MultiplierLabel:SetText(string.format(
+                "Multipliers: FS x%s · BT x%s · MS x%s · JF x%s · PP x%s\nRep: %s · Total Power: %s",
+                multiplier("FS"), multiplier("BT"), multiplier("MS"), multiplier("JF"), multiplier("PP"),
+                statText("RepTxt"), fmt(fs + bt + pp)
+            ))
+
+            KillLabel:SetText("Kills this session: " .. tostring(State.Kills))
+
+            local zone = State.FarmZone
+            local myTP = fs + bt + pp
+            if zone then
+                if State.FarmBlocked then
+                    FarmStatusLabel:SetText(string.format(
+                        "Target: T%d %s · needs %s TP · you have %s\nSKIPPED: damage too low for this tier.",
+                        zone.tier, zone.name, fmt(zone.tp), fmt(myTP)
+                    ))
+                else
+                    local antiOn = Toggles.AntiKill and Toggles.AntiKill.Value
+                    local hover = tonumber(Options.HoverHeight.Value) or 10
+                    local orbit = tonumber(Options.OrbitRadius.Value) or 5
+                    FarmStatusLabel:SetText(string.format(
+                        "Target: T%d %s · recommended %s TP · you have %s\nAnti-Kill: %s · hover %d · orbit %d",
+                        zone.tier, zone.name, fmt(zone.tp), fmt(myTP),
+                        antiOn and "ON" or "off", hover, orbit
+                    ))
+                end
+            else
+                FarmStatusLabel:SetText("Target: —")
+            end
+        end)
+        task.wait(1)
+    end
+end)
+
+task.spawn(function()
+    while State.Running do
+        local enabled = Toggles.AntiAFK and Toggles.AntiAFK.Value
+        if enabled then
+            local hum = getHum()
+            if hum and hum.Health > 0 then
+                pcall(function()
+                    hum.Jump = true
+                end)
+            end
+        end
+        task.wait(25)
+    end
+end)
+
+Options.AutoKillKey:OnClick(function()
+    if Toggles.AutoKill then
+        Toggles.AutoKill:SetValue(not Toggles.AutoKill.Value)
+    end
+end)
+
+-- ============================================================
+-- UI SETTINGS
+-- ============================================================
+
+local MenuGroup = Tabs["UI Settings"]:AddGroupbox({
+    Side = "Left",
+    Name = "Menu",
+    IconName = "wrench",
+})
+
+MenuGroup:AddToggle("KeybindMenuOpen", {
+    Default = Library.KeybindFrame.Visible,
+    Text = "Open Keybind Menu",
+    Callback = function(value)
+        Library.KeybindFrame.Visible = value
+    end,
+})
+
+MenuGroup:AddToggle("ShowCustomCursor", {
+    Text = "Custom Cursor",
+    Default = Library.ShowCustomCursor,
+    Callback = function(Value)
+        Library.ShowCustomCursor = Value
+    end,
+})
+
+MenuGroup:AddToggle("AlwaysOnTop", {
+    Text = "Always On Top",
+    Default = Window.AlwaysOnTop,
+    Callback = function(Value)
+        Window:SetAlwaysOnTop(Value)
+    end,
+})
+
+MenuGroup:AddToggle("SnowEffect", {
+    Text = "Snow Background",
+    Default = true,
+    Callback = function(Value)
+        if Window.SetSnowEnabled then
+            Window:SetSnowEnabled(Value)
+        end
+    end,
+})
+
+MenuGroup:AddDropdown("NotificationSide", {
+    Values = { "Left", "Right" },
+    Default = "Right",
+    Text = "Notification Side",
+    Callback = function(Value)
+        Library:SetNotifySide(Value)
+    end,
+})
+
+MenuGroup:AddDropdown("DPIDropdown", {
+    Values = { "50%", "75%", "100%", "125%", "150%", "175%", "200%" },
+    Default = "100%",
+    Text = "DPI Scale",
+    Callback = function(Value)
+        Value = tostring(Value or "100%"):gsub("%%", "")
+        local DPI = tonumber(Value) or 100
+        Library:SetDPIScale(DPI)
+    end,
+})
+
+do
+    local dpiValue = Options.DPIDropdown and Options.DPIDropdown.Value
+    if typeof(dpiValue) == "string" then
+        local cleaned = dpiValue:gsub("%%", "")
+        Library:SetDPIScale(tonumber(cleaned) or 100)
+    end
+end
+
+MenuGroup:AddSlider("UICornerSlider", {
+    Text = "Corner Radius",
+    Default = Library.CornerRadius,
+    Min = 0,
+    Max = 20,
+    Rounding = 0,
+    Callback = function(value)
+        Window:SetCornerRadius(value)
+    end,
+})
+
+MenuGroup:AddDivider()
+MenuGroup:AddLabel("Menu bind")
+    :AddKeyPicker("MenuKeybind", { Default = "RightShift", NoUI = true, Text = "Menu keybind" })
+
+MenuGroup:AddButton("Unload", function()
+    Library:Unload()
+end)
+
+Library.ToggleKeybind = Options.MenuKeybind
+
+-- ============================================================
+-- MANAGERS
+-- ============================================================
+
+ThemeManager:SetLibrary(Library)
+SaveManager:SetLibrary(Library)
+
+if SaveManager.Ignore then
+    for _, Key in {
+        "BackgroundColor", "MainColor", "AccentColor", "OutlineColor",
+        "FontColor", "FontFace", "BackgroundImage",
+        "ThemeManager_ThemeList", "ThemeManager_CustomThemeList",
+        "ThemeManager_CustomThemeName", "ThemeManager_ThemeJSON",
+    } do
+        SaveManager.Ignore[Key] = nil
+    end
+end
+
+SaveManager:SetIgnoreIndexes({ "MenuKeybind" })
+
+ThemeManager:SetFolder("ZEXHub")
+SaveManager:SetFolder("ZEXHub/MuscleLegends")
+SaveManager:SetSubFolder("place-" .. tostring(game.PlaceId))
+
+SaveManager:BuildConfigSection(Tabs["UI Settings"])
+ThemeManager:ApplyToTab(Tabs["UI Settings"])
+
+SaveManager:LoadAutoloadConfig()
+
+task.defer(function()
+    local dpiValue = Options.DPIDropdown and Options.DPIDropdown.Value
+    if typeof(dpiValue) == "string" then
+        local cleaned = dpiValue:gsub("%%", "")
+        Library:SetDPIScale(tonumber(cleaned) or 100)
+    end
+
+    if Window.SetSnowEnabled then
+        local snowOn = true
+        if Toggles and Toggles.SnowEffect then
+            snowOn = Toggles.SnowEffect.Value == true
+        end
+        Window:SetSnowEnabled(false)
+        task.wait()
+        Window:SetSnowEnabled(snowOn)
+    end
+end)
+
+Library:OnUnload(function()
+    State.Running = false
+
+    for model, label in pairs(State.ESP) do
+        if label and label.Parent then
+            label.Parent:Destroy()
+        end
+        State.ESP[model] = nil
+    end
+
+    unequipAll()
+
+    if getgenv().ZEX_PWT_STATE then
+        getgenv().ZEX_PWT_STATE = nil
+    end
+
+    print("[ZEX] Muscle Legends hub unloaded")
+end)
+
+notify("ZEX HUB", "Muscle Legends loaded. Tabs: Auto Train, Auto Farm, Misc.", 5)
