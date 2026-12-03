@@ -1,4 +1,5 @@
-
+-- ZEX HUB · Muscle Legends (Super Power Training)
+-- Auto Train · Auto Farm · ESP · Stats
 
 local repo = "https://raw.githubusercontent.com/SETHHHX/Zex-Ui-Lib/main/"
 
@@ -27,7 +28,7 @@ Library.ShowToggleFrameInKeybinds = true
 
 local Window = Library:CreateWindow({
     Title = "LUNAR",
-    Subtitle = "Super Power Training Simulator",
+    Subtitle = "Super Power Training",
     Footer = "LUNAR",
     Icon = 99631978572502,
     NotifySide = "Right",
@@ -58,6 +59,7 @@ local Tabs = {
 -- ============================================================
 
 local Players = game:GetService("Players")
+local VirtualUser = game:GetService("VirtualUser")
 local RS = game:GetService("ReplicatedStorage")
 
 local LP = Players.LocalPlayer
@@ -76,6 +78,13 @@ local State = {
     OrbitAngle = 0,
     RetreatUntil = 0,
     Retreated = false,
+    BTRecover = false,
+    PPFlyOwned = false,
+    TeleportAt = {},
+    WeightIndex = nil,
+    WeightMode = nil,
+    WeightCheckedAt = 0,
+    WeightOwned = false,
 }
 
 getgenv().ZEX_PWT_STATE = State
@@ -119,6 +128,37 @@ end
 local function alive()
     local hum = getHum()
     return hum ~= nil and hum.Health > 0
+end
+
+-- The game's own scripts report _G.Flying to the server once per second.
+-- The executor's _G is a different table, so setting only that makes the
+-- game keep sending false and the PP boost flickers. Drive the game's table.
+local function gameEnv()
+    local ok, env = pcall(function()
+        return getrenv and getrenv()
+    end)
+    return ok and env or nil
+end
+
+local function gameFlying()
+    local env = gameEnv()
+    return env and env._G and env._G.Flying or nil
+end
+
+local function setGameFlying(value)
+    local env = gameEnv()
+    if env and env._G then
+        env._G.Flying = value
+        return true
+    end
+    return false
+end
+
+local function hasFlyParts()
+    local root = getRoot()
+    return root ~= nil
+        and (root:FindFirstChild("FlyBodyVel") ~= nil
+            or root:FindFirstChild("FlyBodyGyro") ~= nil)
 end
 
 local function respawn()
@@ -229,6 +269,22 @@ local function statValue(name)
     return parseNum(statText(name))
 end
 
+-- The game keeps its live save in _G.ClientPlrData inside the game scripts'
+-- environment. getgenv() cannot see it; getrenv() can.
+local function clientData()
+    local ok, data = pcall(function()
+        local env = getrenv and getrenv()
+        return env and env._G and env._G.ClientPlrData
+    end)
+    return ok and data or nil
+end
+
+local function mainQuestNo()
+    local data = clientData()
+    local quest = data and data.QuestData and data.QuestData.MainQuest
+    return quest and tonumber(quest.No) or nil
+end
+
 local function multiplier(stat)
     local text = statText(stat .. "MultiplierTxt")
     local num = tonumber(text:gsub("[^%d%.]", ""))
@@ -260,6 +316,71 @@ local function partPos(group, name)
     return nil
 end
 
+-- Live part lookup: the cached positions above are captured at load time and
+-- go stale if the server moves or resizes a pad. Every teleport resolves the
+-- part fresh so the hub does not teleport to an old coordinate forever.
+local function trainingPart(group, name)
+    if not Training then
+        return nil
+    end
+    local folder = Training:FindFirstChild(group)
+    local part = folder and folder:FindFirstChild(name)
+    if part and part:IsA("BasePart") then
+        return part
+    end
+    return nil
+end
+
+local function partTarget(part, extraY)
+    if not part then
+        return nil
+    end
+    -- Land inside the trigger volume, not on top of it: several training
+    -- parts have no collision, so a point above the top drops the character
+    -- out of the area and triggers another teleport.
+    return part.Position + Vector3.new(0, extraY or 3, 0)
+end
+
+-- True only when the character is really off the pad, not merely above it.
+-- Keeps a settled character from being re-teleported every tick.
+local function offPad(root, part)
+    if not (root and part) then
+        return true
+    end
+    local flat = Vector3.new(
+        root.Position.X - part.Position.X,
+        0,
+        root.Position.Z - part.Position.Z
+    )
+    local radius = math.max(part.Size.X, part.Size.Z) * 0.5 + 4
+    local dy = root.Position.Y - part.Position.Y
+    local band = part.Size.Y * 0.5 + 10
+    return flat.Magnitude > radius or dy < -band or dy > band
+end
+
+-- One teleport onto the top of the part, with a cooldown per key. If the
+-- server rejects or drags the character back, the next attempt waits instead
+-- of firing on every loop tick.
+local function teleportToPart(key, part, extraY)
+    local root = getRoot()
+    if not (root and part) then
+        return false
+    end
+    local now = os.clock()
+    local last = State.TeleportAt[key]
+    if last and (now - last) < 4 then
+        return false
+    end
+    State.TeleportAt[key] = now
+    local target = partTarget(part, extraY)
+    pcall(function()
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
+        root.CFrame = CFrame.new(target)
+    end)
+    return true
+end
+
 -- Body Toughness pools: Give per tick, BT requirement, position
 local BT_POOLS = {
     { id = "Water",      label = "Water · 5x (100 BT)",       give = 5,      req = 100,     part = "Water",            pos = partPos("BodyToughness", "Water") },
@@ -272,22 +393,26 @@ local BT_POOLS = {
     { id = "LavaPart2",  label = "Lava 2 · 800,000x (10T BT)", give = 800000, req = 1e13,   part = "LavaPart2",        pos = partPos("BodyToughness", "LavaPart2") },
 }
 
--- Fist Strength areas: Fist Training tool inside the area
+-- Fist Strength areas: Fist Training tool inside the area. Area 1 has no
+-- part: it is the "train anywhere" tier (1x at Main Quest 1).
 local FS_AREAS = {
-    { id = "a2", label = "Area 2 · 10x",       give = 10,      req = 0,     part = "TrainingArea_2", pos = partPos("FistStrength", "TrainingArea_2") },
-    { id = "a3", label = "Area 3 · 100x",      give = 100,     req = 0,     part = "TrainingArea_3", pos = partPos("FistStrength", "TrainingArea_3") },
-    { id = "a4", label = "Area 4 · 2,000x",    give = 2000,    req = 1e9,   part = "TrainingArea_4", pos = partPos("FistStrength", "TrainingArea_4") },
-    { id = "a5", label = "Area 5 · 40,000x",   give = 40000,   req = 1e11,  part = "TrainingArea_5", pos = partPos("FistStrength", "TrainingArea_5") },
-    { id = "a6", label = "Area 6 · 800,000x",  give = 800000,  req = 1e13,  part = "TrainingArea_6", pos = partPos("FistStrength", "TrainingArea_6") },
+    { id = "a1", label = "Area 1 · 1x (anywhere)",  give = 1,     req = 0,    quest = 1,  part = nil, pos = nil },
+    { id = "a2", label = "Area 2 · 10x",       give = 10,      req = 0,     quest = 4,  part = "TrainingArea_2", pos = partPos("FistStrength", "TrainingArea_2") },
+    { id = "a3", label = "Area 3 · 100x",      give = 100,     req = 0,     quest = 10, part = "TrainingArea_3", pos = partPos("FistStrength", "TrainingArea_3") },
+    { id = "a4", label = "Area 4 · 2,000x",    give = 2000,    req = 1e9,   quest = 10, part = "TrainingArea_4", pos = partPos("FistStrength", "TrainingArea_4") },
+    { id = "a5", label = "Area 5 · 40,000x",   give = 40000,   req = 1e11,  quest = 10, part = "TrainingArea_5", pos = partPos("FistStrength", "TrainingArea_5") },
+    { id = "a6", label = "Area 6 · 800,000x",  give = 800000,  req = 1e13,  quest = 10, part = "TrainingArea_6", pos = partPos("FistStrength", "TrainingArea_6") },
 }
 
--- Psychic Power areas: Meditate inside the area
+-- Psychic Power areas: Meditate inside the area. Areas 1 and 2 have no
+-- part: they are the "train anywhere" tiers (1x at Main Quest 3, 10x at 10).
 local PP_AREAS = {
-    { id = "anywhere", label = "Anywhere · 1x",        give = 1,        req = 0 },
-    { id = "p3",  label = "Area 3 · 100x",            give = 100,      req = 1e6,   part = "TrainingArea_3", pos = partPos("PsychicPower", "TrainingArea_3") },
-    { id = "p4",  label = "Area 4 · 10,000x",         give = 1e4,      req = 1e9,   part = "TrainingArea_4", pos = partPos("PsychicPower", "TrainingArea_4") },
-    { id = "p5",  label = "Area 5 · 1,000,000x",      give = 1e6,      req = 1e12,  part = "TrainingArea_5", pos = partPos("PsychicPower", "TrainingArea_5") },
-    { id = "p6",  label = "Area 6 · 100,000,000x",    give = 1e8,      req = 1e15,  part = "TrainingArea_6", pos = partPos("PsychicPower", "TrainingArea_6") },
+    { id = "p1",  label = "Area 1 · 1x (anywhere)",   give = 1,   req = 0,     part = nil, pos = nil },
+    { id = "p2",  label = "Area 2 · 10x (anywhere)",  give = 10,  req = 0,     part = nil, pos = nil },
+    { id = "p3",  label = "Area 3 · 100x",            give = 100,      req = 1e6,   quest = 10, part = "TrainingArea_3", pos = partPos("PsychicPower", "TrainingArea_3") },
+    { id = "p4",  label = "Area 4 · 10,000x",         give = 1e4,      req = 1e9,   quest = 10, part = "TrainingArea_4", pos = partPos("PsychicPower", "TrainingArea_4") },
+    { id = "p5",  label = "Area 5 · 1,000,000x",      give = 1e6,      req = 1e12,  quest = 10, part = "TrainingArea_5", pos = partPos("PsychicPower", "TrainingArea_5") },
+    { id = "p6",  label = "Area 6 · 100,000,000x",    give = 1e8,      req = 1e15,  quest = 10, part = "TrainingArea_6", pos = partPos("PsychicPower", "TrainingArea_6") },
     { id = "p7",  label = "Area 7 · 2B",              give = 2e9,      req = 1e17,  part = "TrainingArea_7", pos = partPos("PsychicPower", "TrainingArea_7") },
     { id = "p8",  label = "Area 8 · 40B",             give = 4e10,     req = 1e19,  part = "TrainingArea_8", pos = partPos("PsychicPower", "TrainingArea_8") },
     { id = "p9",  label = "Area 9 · 800B",            give = 8e11,     req = 1e21,  part = "TrainingArea_9", pos = partPos("PsychicPower", "TrainingArea_9") },
@@ -327,10 +452,22 @@ end
 
 local function resolveFSArea(choice)
     local fs = statValue("FSTxt")
-    if choice == "auto" then
+    local quest = mainQuestNo()
+
+    local function unlocked(area)
+        if area.req > 0 and fs < area.req then
+            return false
+        end
+        if area.quest and quest and quest < area.quest then
+            return false
+        end
+        return true
+    end
+
+    if choice == "auto" or choice == nil then
         local best = FS_AREAS[1]
         for _, area in ipairs(FS_AREAS) do
-            if area.req > 0 and fs >= area.req then
+            if unlocked(area) then
                 best = area
             end
         end
@@ -365,21 +502,39 @@ end
 
 local function resolvePPArea(choice)
     local pp = statValue("PPTxt")
-    if choice == "auto" then
-        local best = PP_AREAS[1]
+    local quest = mainQuestNo()
+
+    local function unlocked(area)
+        if area.req > 0 and pp < area.req then
+            return false
+        end
+        if area.quest and quest and quest < area.quest then
+            return false
+        end
+        return true
+    end
+
+    local anywhere = PP_AREAS[1]
+    if quest and quest >= 10 then
+        anywhere = PP_AREAS[2]
+    end
+
+    if choice == "auto" or choice == "anywhere" or choice == nil then
+        local best = anywhere
         for _, area in ipairs(PP_AREAS) do
-            if area.req > 0 and pp >= area.req then
+            if area.req > 0 and unlocked(area) then
                 best = area
             end
         end
         return best
     end
+
     for _, area in ipairs(PP_AREAS) do
         if area.id == choice then
             return area
         end
     end
-    return PP_AREAS[1]
+    return anywhere
 end
 
 -- ============================================================
@@ -509,6 +664,26 @@ local TrainControls = Tabs.Train:AddGroupbox({
     IconName = "dumbbell",
 })
 
+-- The dropdown component iterates dictionaries with pairs(), so option order
+-- is hash order. Arrays keep the order; the formatters turn IDs into labels
+-- while the stored value stays the same ID the rest of the script reads.
+local function labelLookup(labels)
+    return function(id)
+        return labels[id] or tostring(id)
+    end
+end
+
+local FS_AREA_LABELS = {
+    auto = "Auto (best unlocked)",
+    a1 = "Area 1 · 1x (anywhere)",
+    a2 = "Area 2 · 10x",
+    a3 = "Area 3 · 100x",
+    a4 = "Area 4 · 2,000x",
+    a5 = "Area 5 · 40,000x",
+    a6 = "Area 6 · 800,000x",
+}
+local FS_AREA_ORDER = { "auto", "a1", "a2", "a3", "a4", "a5", "a6" }
+
 TrainControls:AddToggle("AutoTrainFS", {
     Text = "Auto Train Fist Strength",
     Tooltip = "Teleports to the selected area and cycles Fist Training.\nArea 3+ needs MainQuest 10 to pay out.",
@@ -516,16 +691,11 @@ TrainControls:AddToggle("AutoTrainFS", {
 })
 
 TrainControls:AddDropdown("FSArea", {
-    Values = {
-        auto = "Auto (best unlocked)",
-        a2 = "Area 2 · 10x",
-        a3 = "Area 3 · 100x",
-        a4 = "Area 4 · 2,000x",
-        a5 = "Area 5 · 40,000x",
-        a6 = "Area 6 · 800,000x",
-    },
+    Values = FS_AREA_ORDER,
     Default = "auto",
     Text = "FS Training Area",
+    FormatListValue = labelLookup(FS_AREA_LABELS),
+    FormatDisplayValue = labelLookup(FS_AREA_LABELS),
 })
 
 TrainControls:AddSlider("FSDelay", {
@@ -545,21 +715,37 @@ TrainControls:AddToggle("AutoTrainBT", {
     Default = false,
 })
 
+local BT_POOL_LABELS = {
+    auto = "Auto (highest unlocked)",
+    Water = "Water · 5x",
+    FirePart = "Fire Pit · 10x",
+    IcePart = "Ice Bath · 20x",
+    TornadoTouchPart = "Tornado · 50x",
+    LavaPart = "Volcano · 100x",
+    GreenFirePart = "Green Fire · 2,000x",
+    AcidPart = "Acid · 40,000x",
+    LavaPart2 = "Lava 2 · 800,000x",
+}
+local BT_POOL_ORDER = {
+    "auto", "Water", "FirePart", "IcePart", "TornadoTouchPart",
+    "LavaPart", "GreenFirePart", "AcidPart", "LavaPart2",
+}
+
 TrainControls:AddDropdown("BTPool", {
-    Values = {
-        auto = "Auto (highest survivable)",
-        Water = "Water · 5x",
-        FirePart = "Fire Pit · 10x",
-        IcePart = "Ice Bath · 20x",
-        TornadoTouchPart = "Tornado · 50x",
-        LavaPart = "Volcano · 100x",
-        GreenFirePart = "Green Fire · 2,000x",
-        AcidPart = "Acid · 40,000x",
-        LavaPart2 = "Lava 2 · 800,000x",
-    },
+    Values = BT_POOL_ORDER,
     Default = "auto",
     Text = "BT Pool",
+    FormatListValue = labelLookup(BT_POOL_LABELS),
+    FormatDisplayValue = labelLookup(BT_POOL_LABELS),
 })
+
+TrainControls:AddToggle("BTRetreat", {
+    Text = "Auto retreat to Water (BT)",
+    Tooltip = "OFF: never leaves the selected pool.\\nON: moves to Water under 25% HP and returns at 95%.",
+    Default = false,
+})
+
+local BTStatusLabel = TrainControls:AddLabel("BT: idle")
 
 TrainControls:AddDivider()
 
@@ -568,38 +754,62 @@ TrainControls:AddToggle("AutoTrainPP", {
     Default = false,
 })
 
+local PP_AREA_LABELS = {
+    auto = "Auto (best unlocked)",
+    anywhere = "Anywhere · auto tier",
+    p1 = "Area 1 · 1x (anywhere)",
+    p2 = "Area 2 · 10x (anywhere)",
+    p3 = "Area 3 · 100x",
+    p4 = "Area 4 · 10,000x",
+    p5 = "Area 5 · 1,000,000x",
+    p6 = "Area 6 · 100,000,000x",
+    p7 = "Area 7 · 2B",
+    p8 = "Area 8 · 40B",
+    p9 = "Area 9 · 800B",
+    p10 = "Area 10 · 60T",
+    p11 = "Area 11 · 5Qa",
+    p12 = "Area 12 · 400Qa",
+}
+local PP_AREA_ORDER = {
+    "auto", "p1", "p2", "p3", "p4", "p5", "p6",
+    "p7", "p8", "p9", "p10", "p11", "p12",
+}
+
 TrainControls:AddDropdown("PPArea", {
-    Values = {
-        auto = "Auto (best unlocked)",
-        anywhere = "Anywhere · 1x",
-        p3 = "Area 3 · 100x",
-        p4 = "Area 4 · 10,000x",
-        p5 = "Area 5 · 1,000,000x",
-        p6 = "Area 6 · 100,000,000x",
-        p7 = "Area 7 · 2B",
-        p8 = "Area 8 · 40B",
-        p9 = "Area 9 · 800B",
-        p10 = "Area 10 · 60T",
-        p11 = "Area 11 · 5Qa",
-        p12 = "Area 12 · 400Qa",
-    },
+    Values = PP_AREA_ORDER,
     Default = "auto",
     Text = "PP Training Area",
+    FormatListValue = labelLookup(PP_AREA_LABELS),
+    FormatDisplayValue = labelLookup(PP_AREA_LABELS),
+})
+
+TrainControls:AddToggle("PPFlyBoost", {
+    Text = "Fly boost for PP (x7)",
+    Tooltip = "Reports flying status while meditating. Measured PP gain: 40/s -> 280/s.",
+    Default = true,
 })
 
 TrainControls:AddDivider()
 
 TrainControls:AddToggle("AutoMS", {
     Text = "AFK Movement Speed",
-    Tooltip = "Stands on the AFK_MS pad (~5.3 MS/s measured).",
+    Tooltip = "Stands on the AFK_MS pad (~5.3 MS/s measured).\\nAuto Weight multiplies the gain.",
     Default = false,
 })
 
 TrainControls:AddToggle("AutoJF", {
     Text = "AFK Jump Force",
-    Tooltip = "Stands on the AFK_JS pad (~8 JF/s measured).",
+    Tooltip = "Stands on the AFK_JS pad (~8 JF/s measured).\\nAuto Weight multiplies the gain.",
     Default = false,
 })
+
+TrainControls:AddToggle("AutoWeight", {
+    Text = "Auto Weight (MS / JF)",
+    Tooltip = "Equips the heaviest weight your stats allow while training MS/JF.\\n1 TON measured x5 gain. Unequips when training stops.",
+    Default = true,
+})
+
+local WeightLabel = TrainControls:AddLabel("Weight: —")
 
 TrainControls:AddDivider()
 
@@ -609,11 +819,22 @@ TrainControls:AddToggle("AutoUpgrade", {
     Default = false,
 })
 
+local UPGRADE_STAT_LABELS = {
+    FS = "Fist Strength",
+    BT = "Body Toughness",
+    MS = "Movement Speed",
+    JF = "Jump Force",
+    PP = "Psychic Power",
+}
+local UPGRADE_STAT_ORDER = { "FS", "BT", "MS", "JF", "PP" }
+
 TrainControls:AddDropdown("UpgradeStats", {
-    Values = { FS = "Fist Strength", BT = "Body Toughness", MS = "Movement Speed", JF = "Jump Force", PP = "Psychic Power" },
+    Values = UPGRADE_STAT_ORDER,
     Default = 1,
     Multi = true,
     Text = "Stats to upgrade",
+    FormatListValue = labelLookup(UPGRADE_STAT_LABELS),
+    FormatDisplayValue = labelLookup(UPGRADE_STAT_LABELS),
 })
 
 -- ============================================================
@@ -653,18 +874,21 @@ FarmControls:AddToggle("AutoKill", {
     Default = false,
 })
 
+local ENEMY_ZONE_ORDER = { "nearest" }
+local ENEMY_ZONE_LABELS = { nearest = "Nearest monster" }
+for _, zone in ipairs(ZONES) do
+    table.insert(ENEMY_ZONE_ORDER, zone.id)
+    ENEMY_ZONE_LABELS[zone.id] = string.format("T%d · %s", zone.tier, zone.name)
+end
+
 FarmControls:AddDropdown("EnemyZone", {
-    Values = (function()
-        local values = { nearest = "Nearest monster" }
-        for _, zone in ipairs(ZONES) do
-            values[zone.id] = string.format("T%d · %s", zone.tier, zone.name)
-        end
-        return values
-    end)(),
+    Values = ENEMY_ZONE_ORDER,
     Default = "nearest",
     Searchable = true,
     Text = "Enemy type",
     Tooltip = "Pick the NPC tier to farm, or hunt the nearest one.",
+    FormatListValue = labelLookup(ENEMY_ZONE_LABELS),
+    FormatDisplayValue = labelLookup(ENEMY_ZONE_LABELS),
 })
 
 FarmControls:AddSlider("FarmDelay", {
@@ -732,7 +956,7 @@ FarmControls:AddToggle("OrbitJitter", {
 })
 
 FarmControls:AddToggle("RetreatLowHP", {
-    Text = "Retreat to water on low HP",
+    Text = "Safe-zone retreat on low HP",
     Default = true,
 })
 
@@ -774,10 +998,34 @@ local MiscUtils = Tabs.Misc:AddGroupbox({
     IconName = "wrench",
 })
 
+-- Idle kick: VirtualUser click on the Idled event. One connection, stored in
+-- getgenv so a reload replaces it instead of stacking a second handler.
+local function setAntiAFK(enabled)
+    if getgenv().CleanAntiAfkConn then
+        pcall(function()
+            getgenv().CleanAntiAfkConn:Disconnect()
+        end)
+        getgenv().CleanAntiAfkConn = nil
+    end
+
+    if enabled then
+        getgenv().CleanAntiAfkConn = LP.Idled:Connect(function()
+            pcall(function()
+                VirtualUser:CaptureController()
+                VirtualUser:ClickButton2(Vector2.new())
+            end)
+        end)
+    end
+end
+
 MiscUtils:AddToggle("AntiAFK", {
     Text = "Anti AFK",
+    Tooltip = "Keeps the idle kick away with a VirtualUser click.",
     Default = true,
+    Callback = setAntiAFK,
 })
+
+setAntiAFK(true)
 
 MiscUtils:AddButton({
     Text = "Respawn now",
@@ -826,16 +1074,17 @@ local function actionFS()
         return
     end
     local area = resolveFSArea(Options.FSArea.Value)
-    if not area or not area.pos then
+    if not area then
         return
     end
-    local root = getRoot()
-    if not root then
-        return
-    end
-    if (root.Position - area.pos).Magnitude > 18 then
-        teleport(area.pos + Vector3.new(0, 5, 0))
-        task.wait(0.3)
+    if area.part then
+        local part = trainingPart("FistStrength", area.part)
+        local root = getRoot()
+        if part and root and offPad(root, part) then
+            if teleportToPart("FS", part, 3) then
+                task.wait(0.3)
+            end
+        end
     end
     local tool = equipTool("Fist Training")
     if tool then
@@ -850,19 +1099,39 @@ local function actionBT()
     if not (hum and root) or hum.Health <= 0 then
         return
     end
-    local water = resolveBTPool("Water")
-    if hum.Health < hum.MaxHealth * 0.5 then
-        if water and water.pos then
-            teleport(water.pos + Vector3.new(0, 3, 0))
+
+    local autoRetreat = Toggles.BTRetreat and Toggles.BTRetreat.Value
+    local pct = hum.Health / math.max(1, hum.MaxHealth)
+
+    if autoRetreat then
+        -- Hysteresis: enter recovery under 25% HP, leave it at 95% so the
+        -- character does not bounce between Water and the selected pool.
+        if pct <= 0.25 then
+            State.BTRecover = true
         end
-        return
+        if State.BTRecover then
+            if pct >= 0.95 then
+                State.BTRecover = false
+            else
+                local water = resolveBTPool("Water")
+                local waterPart = water and water.part and trainingPart("BodyToughness", water.part)
+                if waterPart and offPad(root, waterPart) then
+                    teleportToPart("BT", waterPart, 3)
+                end
+                return
+            end
+        end
+    else
+        State.BTRecover = false
     end
+
     local pool = resolveBTPool(Options.BTPool.Value)
-    if not pool or not pool.pos then
+    if not pool or not pool.part then
         return
     end
-    if (root.Position - pool.pos).Magnitude > 8 then
-        teleport(pool.pos + Vector3.new(0, 3, 0))
+    local part = trainingPart("BodyToughness", pool.part)
+    if part and offPad(root, part) then
+        teleportToPart("BT", part, 3)
     end
 end
 
@@ -871,30 +1140,144 @@ local function actionPP()
         return
     end
     local area = resolvePPArea(Options.PPArea.Value)
-    if area and area.pos then
+    if area and area.part then
+        local part = trainingPart("PsychicPower", area.part)
         local root = getRoot()
-        if root and (root.Position - area.pos).Magnitude > 18 then
-            teleport(area.pos + Vector3.new(0, 4, 0))
-            task.wait(0.3)
+        if part and root and offPad(root, part) then
+            if teleportToPart("PP", part, 3) then
+                task.wait(0.3)
+            end
         end
     end
-    equipTool("Meditate")
+
+    -- Meditate applies once. Re-equipping it every tick restarts the sit
+    -- animation and delays the training, so only equip when it is not active.
+    local env = gameEnv()
+    local meditating = env and env._G and env._G.Meditating == true
+    if not meditating then
+        equipTool("Meditate")
+    end
 end
 
-local function padPos(folderName)
+local WEIGHTS = {
+    { index = 1, label = "100 LB",   reqMS = 0,     reqJF = 0 },
+    { index = 2, label = "1 TON",    reqMS = 1e4,   reqJF = 1e4 },
+    { index = 3, label = "10 TON",   reqMS = 0,     reqJF = 2e4 },
+    { index = 4, label = "100 TON",  reqMS = 5e4,   reqJF = 5e4 },
+    { index = 5, label = "1K TON",   reqMS = 2.5e5, reqJF = 2.5e5 },
+    { index = 6, label = "10K TON",  reqMS = 1e6,   reqJF = 1e6 },
+    { index = 7, label = "100K TON", reqMS = 5e6,   reqJF = 5e6 },
+    { index = 8, label = "1M TON",   reqMS = 2.5e7, reqJF = 2.5e7 },
+    { index = 9, label = "10M TON",  reqMS = 1e8,   reqJF = 1e8 },
+}
+
+local function equipWeight(index)
+    fire({ "EquipWeight_Request", index })
+end
+
+local function weightPasses(mode)
+    local hum = getHum()
+    if not hum then
+        return false
+    end
+    if mode == "MS" then
+        return hum.WalkSpeed > 9
+    end
+    return hum.JumpPower > 9
+end
+
+local function bestWeightFor(mode)
+    local ms = statValue("MSTxt")
+    local jf = statValue("JFTxt")
+    local best = 0
+    for _, entry in ipairs(WEIGHTS) do
+        if ms >= entry.reqMS and jf >= entry.reqJF then
+            best = entry.index
+        end
+    end
+
+    if best > 0 then
+        equipWeight(best)
+        task.wait(0.7)
+        if weightPasses(mode) then
+            return best
+        end
+        for index = best - 1, 1, -1 do
+            equipWeight(index)
+            task.wait(0.7)
+            if weightPasses(mode) then
+                return index
+            end
+        end
+    end
+
+    equipWeight(0)
+    task.wait(0.5)
+    return 0
+end
+
+local function weightLabelFor(index)
+    for _, entry in ipairs(WEIGHTS) do
+        if entry.index == index then
+            return entry.label
+        end
+    end
+    return "none"
+end
+
+local function ensureWeight(mode)
+    if not Toggles.AutoWeight or not Toggles.AutoWeight.Value then
+        return
+    end
+    local now = os.clock()
+    if State.WeightMode == mode
+        and State.WeightIndex ~= nil
+        and (now - (State.WeightCheckedAt or 0)) < 20
+    then
+        return
+    end
+
+    local index = bestWeightFor(mode)
+    State.WeightMode = mode
+    State.WeightIndex = index
+    State.WeightCheckedAt = now
+    if index > 0 then
+        State.WeightOwned = true
+    end
+
+    pcall(function()
+        local hum = getHum()
+        WeightLabel:SetText(string.format(
+            "Weight: %s · WS %d · JP %d",
+            weightLabelFor(index),
+            hum and math.floor(hum.WalkSpeed) or 0,
+            hum and math.floor(hum.JumpPower) or 0
+        ))
+    end)
+end
+
+local function padPart(folderName)
     local folder = Map and Map:FindFirstChild(folderName)
-    local part = folder and folder:GetChildren()[1]
-    return part and part.Position or nil
+    if not folder then
+        return nil
+    end
+    for _, child in ipairs(folder:GetChildren()) do
+        if child:IsA("BasePart") then
+            return child
+        end
+    end
+    return nil
 end
 
 local function actionMS()
     if not alive() then
         return
     end
-    local pos = padPos("AFK_MS")
+    ensureWeight("MS")
+    local part = padPart("AFK_MS")
     local root = getRoot()
-    if pos and root and (root.Position - pos).Magnitude > 10 then
-        teleport(pos + Vector3.new(0, 3, 0))
+    if part and root and offPad(root, part) then
+        teleportToPart("MS", part, 3)
     end
 end
 
@@ -902,10 +1285,11 @@ local function actionJF()
     if not alive() then
         return
     end
-    local pos = padPos("AFK_JS")
+    ensureWeight("JF")
+    local part = padPart("AFK_JS")
     local root = getRoot()
-    if pos and root and (root.Position - pos).Magnitude > 10 then
-        teleport(pos + Vector3.new(0, 3, 0))
+    if part and root and offPad(root, part) then
+        teleportToPart("JF", part, 3)
     end
 end
 
@@ -1037,6 +1421,71 @@ task.spawn(function()
             pcall(actionJF)
         end
         task.wait(1)
+    end
+end)
+
+-- Flying status is its own loop. While PP is training and the boost is on,
+-- the remote reports true; the training action never sends it. The game's own
+-- scripts read getrenv()._G.Flying, so that flag is kept true too or the game
+-- sends false over this same remote once per second.
+task.spawn(function()
+    local boosted = false
+    while State.Running do
+        local ppTraining = false
+        if multiRunning() then
+            ppTraining = State.MultiCurrent ~= nil and State.MultiCurrent.id == "PP"
+        elseif Toggles.AutoTrainPP and Toggles.AutoTrainPP.Value and not farmActive() then
+            ppTraining = true
+        end
+        local boost = not Toggles.PPFlyBoost or Toggles.PPFlyBoost.Value
+
+        if ppTraining and boost then
+            State.PPFlyOwned = true
+            setGameFlying(true)
+            fire({ "Update_Flying_Status", true })
+            boosted = true
+        elseif boosted then
+            -- Do not clear a real manual flight; only clear what the hub set.
+            if not hasFlyParts() then
+                _G.Flying = false
+                setGameFlying(false)
+                fire({ "Update_Flying_Status", false })
+            end
+            State.PPFlyOwned = false
+            boosted = false
+        end
+
+        task.wait(0.5)
+    end
+end)
+
+-- Removes the training weight once MS/JF training stops. Only removes it if
+-- the hub equipped it, so a manual weight choice is left alone until then.
+task.spawn(function()
+    while State.Running do
+        local training = false
+        if multiRunning() then
+            local current = State.MultiCurrent
+            training = current ~= nil and (current.id == "MS" or current.id == "JF")
+        else
+            local ms = Toggles.AutoMS and Toggles.AutoMS.Value
+            local jf = Toggles.AutoJF and Toggles.AutoJF.Value
+            training = (ms or jf) and not farmActive()
+        end
+
+        local autoWeightOn = Toggles.AutoWeight and Toggles.AutoWeight.Value
+        if (not training or not autoWeightOn) and State.WeightOwned then
+            equipWeight(0)
+            State.WeightOwned = false
+            State.WeightIndex = nil
+            State.WeightMode = nil
+            State.WeightCheckedAt = 0
+            pcall(function()
+                WeightLabel:SetText("Weight: none")
+            end)
+        end
+
+        task.wait(0.5)
     end
 end)
 
@@ -1351,6 +1800,46 @@ task.spawn(function()
 
             KillLabel:SetText("Kills this session: " .. tostring(State.Kills))
 
+            local humNow = getHum()
+            if Toggles.AutoTrainBT and Toggles.AutoTrainBT.Value and humNow then
+                local pool = resolveBTPool(Options.BTPool.Value)
+                local hpPct = math.floor((humNow.Health / math.max(1, humNow.MaxHealth)) * 100)
+                if State.BTRecover then
+                    BTStatusLabel:SetText(string.format("BT: recovering at Water · HP %d%%", hpPct))
+                else
+                    BTStatusLabel:SetText(string.format("BT: %s · HP %d%%", pool.label, hpPct))
+                end
+            else
+                BTStatusLabel:SetText("BT: idle")
+            end
+
+            if Toggles.AutoWeight and Toggles.AutoWeight.Value then
+                local weightTraining = false
+                if multiRunning() then
+                    local cur = State.MultiCurrent
+                    weightTraining = cur ~= nil and (cur.id == "MS" or cur.id == "JF")
+                else
+                    local msOn = Toggles.AutoMS and Toggles.AutoMS.Value
+                    local jfOn = Toggles.AutoJF and Toggles.AutoJF.Value
+                    weightTraining = (msOn or jfOn) and not farmActive()
+                end
+
+                if weightTraining and State.WeightIndex and State.WeightIndex > 0 then
+                    WeightLabel:SetText(string.format(
+                        "Weight: %s · WS %d · JP %d",
+                        weightLabelFor(State.WeightIndex),
+                        humNow and math.floor(humNow.WalkSpeed) or 0,
+                        humNow and math.floor(humNow.JumpPower) or 0
+                    ))
+                elseif weightTraining then
+                    WeightLabel:SetText("Weight: checking…")
+                else
+                    WeightLabel:SetText("Weight: none")
+                end
+            else
+                WeightLabel:SetText("Weight: off")
+            end
+
             local zone = State.FarmZone
             local myTP = fs + bt + pp
             if zone then
@@ -1374,21 +1863,6 @@ task.spawn(function()
             end
         end)
         task.wait(1)
-    end
-end)
-
-task.spawn(function()
-    while State.Running do
-        local enabled = Toggles.AntiAFK and Toggles.AntiAFK.Value
-        if enabled then
-            local hum = getHum()
-            if hum and hum.Health > 0 then
-                pcall(function()
-                    hum.Jump = true
-                end)
-            end
-        end
-        task.wait(25)
     end
 end)
 
@@ -1540,6 +2014,26 @@ end)
 
 Library:OnUnload(function()
     State.Running = false
+
+    if getgenv().CleanAntiAfkConn then
+        pcall(function()
+            getgenv().CleanAntiAfkConn:Disconnect()
+        end)
+        getgenv().CleanAntiAfkConn = nil
+    end
+
+    if State.PPFlyOwned then
+        if not hasFlyParts() then
+            _G.Flying = false
+            setGameFlying(false)
+            if Remote then
+                pcall(function()
+                    Remote:FireServer({ "Update_Flying_Status", false })
+                end)
+            end
+        end
+        State.PPFlyOwned = false
+    end
 
     for model, label in pairs(State.ESP) do
         if label and label.Parent then
