@@ -1,0 +1,1623 @@
+-- Anime Cards X - hub
+-- UI: Zex UI (Linoria fork)
+-- PlaceId 140602674623653
+
+local repo = "https://raw.githubusercontent.com/SETHHHX/Zex-Ui-Lib/main/"
+
+local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
+
+-- Icons: the original Lucide repo in Library.lua returns 404, so tabs render
+-- with no icon. Load the maintained fork BEFORE creating any tab.
+if not Library:GetIcon("user") then
+    pcall(function()
+        local source = game:HttpGet("https://raw.githubusercontent.com/notpoiu/lucide-roblox-direct/refs/heads/main/source.lua")
+        local icons = loadstring(source)()
+        if type(icons) == "table" and type(icons.GetAsset) == "function" then
+            Library:SetIconModule(icons)
+        end
+    end)
+end
+
+local ThemeManager = loadstring(game:HttpGet(repo .. "addons/ThemeManager.lua"))()
+local SaveManager = loadstring(game:HttpGet(repo .. "addons/SaveManager.lua"))()
+
+local Options = Library.Options
+local Toggles = Library.Toggles
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local LocalPlayer = Players.LocalPlayer
+
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+local ScheduleInfo = require(ReplicatedStorage.Shared.ScheduleInfo)
+local UpgradesInfo = require(ReplicatedStorage.Shared.UpgradesInfo)
+local GemTreeInfo = require(ReplicatedStorage.Shared.GemTreeInfo)
+local LuckTreeInfo = require(ReplicatedStorage.Shared.LuckTreeInfo)
+local TowerCardsInfo = require(ReplicatedStorage.Shared.TowerCardsInfo)
+local RiftInfo = require(ReplicatedStorage.Shared.RiftInfo)
+local RaidInfo = require(ReplicatedStorage.Shared.RaidInfo)
+local WavesInfo = require(ReplicatedStorage.Shared.WavesInfo)
+local Settings = require(ReplicatedStorage.Client.Settings)
+local DataController = require(LocalPlayer.PlayerScripts.Init.Modules.DataController)
+
+Library.ForceCheckbox = false
+Library.ShowToggleFrameInKeybinds = true
+
+local Window = Library:CreateWindow({
+    Title = "LUNAR",
+    Subtitle = "ANIME CARDS X",
+    Footer = "LUNAR",
+    Icon = 99631978572502,
+    NotifySide = "Right",
+    ShowCustomCursor = false,
+    DisableSearch = true,
+    DisableNotificationBell = true,
+    Center = true,
+    AutoShow = true,
+    Closable = true,
+    Minimizable = true,
+
+    MobileToggleIcon = 99631978572502,
+    MobileToggleSize = 54,
+    ShowMobileButtons = true,
+    Snow = true,
+    SnowCount = 24,
+})
+
+local Tabs = {
+    Farm = Window:AddTab("Farm", "sprout"),
+    Rewards = Window:AddTab("Rewards", "gift"),
+    Dungeons = Window:AddTab("Dungeons", "castle"),
+    Units = Window:AddTab("Units", "users"),
+    Info = Window:AddTab("Info", "info"),
+    ["UI Settings"] = Window:AddTab("UI Settings", "settings"),
+}
+
+-- state -------------------------------------------------------------------
+
+local gen = 0
+
+local State = {
+    towerMode = "Progress",
+    riftPick = "Shibuya",
+    raidBoss = "Zuman",
+    raidDiff = "Medium",
+    lastAction = "Ready.",
+}
+
+local Units = { "", "K", "M", "B", "T", "Qd", "Qn", "Sx", "Sp", "Oc", "No", "Dc" }
+
+local function short(n)
+    n = tonumber(n) or 0
+    local neg = n < 0
+    n = math.abs(n)
+    if n < 1000 then
+        return (neg and "-" or "") .. tostring(math.floor(n))
+    end
+    local i = 1
+    while n >= 1000 and i < #Units do
+        n = n / 1000
+        i = i + 1
+    end
+    local s = string.format("%.1f", n):gsub("%.0$", "")
+    return (neg and "-" or "") .. s .. Units[i]
+end
+
+local function clock(sec)
+    sec = math.max(0, math.floor(tonumber(sec) or 0))
+    return string.format("%d:%02d", sec // 60, sec % 60)
+end
+
+local function attr(name, default)
+    local v = LocalPlayer:GetAttribute(name)
+    if v == nil then
+        return default
+    end
+    return v
+end
+
+local function coins()
+    return tonumber(attr("Coins", 0)) or 0
+end
+
+local function gems()
+    return tonumber(attr("GradeGems", 0)) or 0
+end
+
+local function profile()
+    local ok, p = pcall(function()
+        return DataController.Profile
+    end)
+    if ok then
+        return p
+    end
+    return nil
+end
+
+local function idle()
+    return not LocalPlayer:GetAttribute("TowerState")
+        and not LocalPlayer:GetAttribute("RiftState")
+        and not LocalPlayer:GetAttribute("RaidState")
+end
+
+local function notify(title, text, time)
+    pcall(function()
+        Library:Notify({
+            Title = title,
+            Description = text,
+            Time = time or 4,
+        })
+    end)
+end
+
+local function setLast(text)
+    State.lastAction = tostring(text)
+end
+
+local function setLabel(key, text)
+    local label = Library.Labels[key]
+    if label and label.SetText then
+        pcall(function()
+            label:SetText(text)
+        end)
+    end
+end
+
+-- schedules ---------------------------------------------------------------
+
+local function windowState(name, openTime, offset)
+    local now = workspace:GetServerTimeNow() + (tonumber(offset) or 0)
+    local last = ScheduleInfo.LastStart(name, now)
+    local nextStart = ScheduleInfo.NextStart(name, now)
+    local elapsed = now - last
+    if elapsed < openTime then
+        return true, openTime - elapsed
+    end
+    return false, nextStart - now
+end
+
+local function towerState()
+    local forced = workspace:GetAttribute("TowerForcedUntil")
+    local now = workspace:GetServerTimeNow()
+    if typeof(forced) == "number" and now < forced then
+        return true, forced - now
+    end
+    -- DungeonInfo.State applies this offset before reading the schedule.
+    return windowState("Tower", 60, workspace:GetAttribute("DungeonTimeOffset"))
+end
+
+local function riftState()
+    local forced = workspace:GetAttribute("RiftForcedUntil")
+    local now = workspace:GetServerTimeNow()
+    if typeof(forced) == "number" and now < forced then
+        return true, forced - now
+    end
+    return windowState("Rift", RiftInfo.OpenTime or 60)
+end
+
+local function raidState()
+    -- RaidPortalUntil / RaidNextPortal are set by the server and are the
+    -- authoritative portal state; the schedule is only a fallback.
+    local now = workspace:GetServerTimeNow()
+    local untilAttr = workspace:GetAttribute("RaidPortalUntil")
+    if typeof(untilAttr) == "number" and now < untilAttr then
+        return true, untilAttr - now
+    end
+    local nextAttr = workspace:GetAttribute("RaidNextPortal")
+    if typeof(nextAttr) == "number" and nextAttr > now then
+        return false, nextAttr - now
+    end
+    return windowState("Raid", 60)
+end
+
+-- actions -----------------------------------------------------------------
+
+local function claimAll(manual)
+    local claimed = 0
+    local parts = {}
+
+    if attr("DailyReady", false) then
+        local ok, a = pcall(function()
+            return Remotes.DailyAction:InvokeServer("Claim")
+        end)
+        if ok and a then
+            claimed = claimed + 1
+            parts[#parts + 1] = "Daily"
+        end
+    end
+
+    if attr("AdventReady", false) then
+        local ok, a = pcall(function()
+            return Remotes.AdventAction:InvokeServer("Claim")
+        end)
+        if ok and a then
+            claimed = claimed + 1
+            parts[#parts + 1] = "Advent"
+        end
+    end
+
+    if attr("BPReady", false) then
+        local ok, a = pcall(function()
+            return Remotes.BattlePassAction:InvokeServer("ClaimAll")
+        end)
+        if ok and a then
+            claimed = claimed + 1
+            parts[#parts + 1] = "Battle Pass"
+        end
+    end
+
+    if manual then
+        if claimed > 0 then
+            notify("Rewards", "Claimed: " .. table.concat(parts, ", "))
+            setLast("Claimed: " .. table.concat(parts, ", "))
+        else
+            notify("Rewards", "Nothing pending.")
+            setLast("No rewards pending.")
+        end
+    end
+
+    return claimed
+end
+
+-- codes -------------------------------------------------------------------
+
+local CODE_FILE = "AnimeCardsX_codes.txt"
+local CODE_GROUP = 539523226
+local CODE_GROUP_NAME = "Icathia Studios"
+local CODE_GROUP_URL = "https://www.roblox.com/communities/539523226/Icathia-Studios"
+
+-- Working list, last checked 2026-12-03. Append new ones here as updates drop.
+local gameCodes = {
+    "1KLIKES",
+    "10KFAV",
+    "300KVISITS",
+    "TRADEFIX",
+    "3KFAV",
+    "50KVISITS",
+    "SOULSOCIETY",
+    "UPDATE3",
+    "SANTA26",
+    "UPDATE2",
+}
+
+local claimedCodes = {}
+
+do
+    pcall(function()
+        local raw = readfile(CODE_FILE)
+        for word in string.gmatch(raw or "", "[^,%s]+") do
+            claimedCodes[word:upper()] = true
+        end
+    end)
+end
+
+local function saveClaimed()
+    local list = {}
+    for code in pairs(claimedCodes) do
+        list[#list + 1] = code
+    end
+    table.sort(list)
+    pcall(function()
+        writefile(CODE_FILE, table.concat(list, ","))
+    end)
+end
+
+local codeRun = { running = false, status = "idle" }
+
+local function codePendingCount()
+    local n = 0
+    for _, code in ipairs(gameCodes) do
+        if not claimedCodes[code] then
+            n = n + 1
+        end
+    end
+    return n
+end
+
+local function redeemCodes(manual)
+    if codeRun.running then
+        return
+    end
+
+    if codePendingCount() == 0 then
+        codeRun.status = "all claimed"
+        if manual then
+            notify("Codes", "Every known code is already claimed.")
+        end
+        return
+    end
+
+    local inGroup = false
+    pcall(function()
+        inGroup = LocalPlayer:IsInGroup(CODE_GROUP)
+    end)
+    if not inGroup then
+        codeRun.status = "join the group first"
+        if manual then
+            pcall(function()
+                setclipboard(CODE_GROUP_URL)
+            end)
+            notify("Codes", ("Join %s to redeem. Link copied."):format(CODE_GROUP_NAME), 6)
+        end
+        return
+    end
+
+    codeRun.running = true
+    task.spawn(function()
+        local lastMessage = "idle"
+        for _, code in ipairs(gameCodes) do
+            if Library.Unloaded then
+                break
+            end
+            if not claimedCodes[code] then
+                local attempts = 0
+                while attempts < 4 do
+                    attempts = attempts + 1
+                    local ok, success, msg = pcall(function()
+                        return Remotes.RedeemCode:InvokeServer(code)
+                    end)
+                    local text = tostring(msg or ""):lower()
+
+                    if ok and success then
+                        claimedCodes[code] = true
+                        saveClaimed()
+                        notify("Codes", "Redeemed: " .. code, 4)
+                        setLast("Code redeemed: " .. code)
+                        lastMessage = "redeemed " .. code
+                        break
+                    elseif text:find("slow") then
+                        lastMessage = "rate limited, retrying"
+                        task.wait(20)
+                    elseif text:find("group") or text:find("favorite") then
+                        codeRun.status = "join the group and favorite the game"
+                        codeRun.running = false
+                        return
+                    elseif text:find("invalid") or text:find("expired") or text:find("used") or text:find("already") then
+                        claimedCodes[code] = true
+                        saveClaimed()
+                        lastMessage = "skipped " .. code
+                        break
+                    else
+                        lastMessage = code .. ": " .. tostring(msg or "failed")
+                        task.wait(4)
+                    end
+                end
+                task.wait(6)
+            end
+        end
+        codeRun.status = lastMessage
+        codeRun.running = false
+    end)
+end
+
+local function tryGradeUp(manual)
+    local cost = tonumber(attr("RebirthCost", 0)) or 0
+    if cost <= 0 then
+        return
+    end
+    if coins() < cost then
+        if manual then
+            notify("Grade Up", "Missing Yen: " .. short(cost - coins()))
+        end
+        return
+    end
+
+    local ok, success, newGrade, gemGain = pcall(function()
+        return Remotes.Prestige:InvokeServer()
+    end)
+
+    if ok and success then
+        notify("Grade Up", ("Now Grade %s (+%s gems)"):format(tostring(newGrade), tostring(gemGain or 0)), 5)
+        setLast("Grade Up -> " .. tostring(newGrade))
+    elseif manual then
+        notify("Grade Up", "Failed: " .. tostring(success or newGrade))
+    end
+end
+
+local function buyUpgrades()
+    local p = profile()
+    if not p then
+        return
+    end
+    local owned = p.Upgrades or {}
+    local budget = coins()
+    local best = nil
+
+    for _, node in ipairs(UpgradesInfo.List) do
+        if not owned[node.Id] then
+            local cost = tonumber(node.Cost) or 0
+            if cost > 0 and cost <= budget and (best == nil or cost < best.cost) then
+                best = { node = node, cost = cost }
+            end
+        end
+    end
+
+    if best then
+        local ok, success = pcall(function()
+            return Remotes.BuyUpgrade:InvokeServer(best.node.Id)
+        end)
+        if ok and success then
+            setLast("Upgrade: " .. tostring(best.node.Name))
+        end
+    end
+end
+
+local function buyGemTree()
+    local p = profile()
+    if not p then
+        return
+    end
+    local owned = p.GemTree or {}
+    local budget = gems()
+    local best = nil
+
+    for _, node in ipairs(GemTreeInfo.List) do
+        if not owned[node.Id] then
+            local ok, cost = pcall(function()
+                return GemTreeInfo.CostOf(node)
+            end)
+            cost = ok and tonumber(cost) or tonumber(node.Cost) or 0
+            if cost > 0 and cost <= budget and (best == nil or cost < best.cost) then
+                best = { node = node, cost = cost }
+            end
+        end
+    end
+
+    if best then
+        local ok, success = pcall(function()
+            return Remotes.BuyGemUpgrade:InvokeServer(best.node.Id)
+        end)
+        if ok and success then
+            notify("Gem Tree", best.node.Name .. " bought", 3)
+            setLast("Gem Tree: " .. tostring(best.node.Name))
+        end
+    end
+end
+
+local function buyLuckTree()
+    local p = profile()
+    if not p then
+        return
+    end
+    local owned = p.LuckTree or {}
+    local budget = coins()
+    local best = nil
+
+    for _, node in ipairs(LuckTreeInfo.List) do
+        if not owned[node.Id] then
+            local ok, cost = pcall(function()
+                return LuckTreeInfo.CostOf(node)
+            end)
+            cost = ok and tonumber(cost) or tonumber(node.Cost) or 0
+            if cost > 0 and cost <= budget and (best == nil or cost < best.cost) then
+                best = { node = node, cost = cost }
+            end
+        end
+    end
+
+    if best then
+        local ok, success = pcall(function()
+            return Remotes.BuyLuckUpgrade:InvokeServer(best.node.Id)
+        end)
+        if ok and success then
+            setLast("Luck Tree: " .. tostring(best.node.Name))
+        end
+    end
+end
+
+local function equipBest()
+    local ok, success = pcall(function()
+        return Remotes.InventoryAction:InvokeServer("EquipBest")
+    end)
+    if ok and success then
+        setLast("Equip Best applied.")
+        return true
+    end
+    return false
+end
+
+-- The server ignores rift Join/Open unless the character is at the portal,
+-- same rule as the tower door.
+local function goToRiftPortal()
+    local portal = workspace:FindFirstChild("RiftPortal")
+    local base = portal and portal:FindFirstChild("Base")
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if base and base:IsA("BasePart") and hrp then
+        if (hrp.Position - base.Position).Magnitude > 25 then
+            hrp.CFrame = CFrame.new(base.Position + Vector3.new(0, 5, 8))
+            task.wait(0.9)
+        end
+    end
+end
+
+-- Raid party screen also wants the player standing at the raid portal.
+local function goToRaidPortal()
+    local map = workspace:FindFirstChild("Map")
+    local hub = map and map:FindFirstChild("Hub")
+    local portal = hub and hub:FindFirstChild("RaidPortal")
+    local prompt = portal and portal:FindFirstChild("RaidPrompt", true)
+    local spot = prompt and prompt.Parent
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if spot and spot:IsA("BasePart") and hrp then
+        if (hrp.Position - spot.Position).Magnitude > 25 then
+            hrp.CFrame = CFrame.new(spot.Position + Vector3.new(0, 5, 8))
+            task.wait(0.9)
+        end
+    end
+end
+
+-- Christmas event: Santa drops gift models and the giant gift drops orbs, all
+-- client side under ClientFx.Xmas.XmasGifts. Both carry a ProximityPrompt.
+local function xmasGiftsRoot()
+    local fx = workspace:FindFirstChild("ClientFx")
+    local xmas = fx and fx:FindFirstChild("Xmas")
+    return xmas and xmas:FindFirstChild("XmasGifts")
+end
+
+local function nearestEventPrompt(hrp)
+    local root = xmasGiftsRoot()
+    if not root then
+        return nil
+    end
+    local best, bestPos, bestDist = nil, nil, math.huge
+    for _, d in ipairs(root:GetDescendants()) do
+        if d:IsA("ProximityPrompt") and d.Enabled then
+            local part = d.Parent
+            if part and part:IsA("BasePart") then
+                local dist = (part.Position - hrp.Position).Magnitude
+                if dist < bestDist then
+                    best, bestPos, bestDist = d, part.Position, dist
+                end
+            end
+        end
+    end
+    return best, bestPos
+end
+
+-- tower cards -------------------------------------------------------------
+
+local progresoPriority = {
+    "Awakening", "GlassCannon", "Blades", "Frenzy", "IronWall", "SecondWind",
+    "CritEye", "BossSlayer", "Overcharge", "Treasure", "GoldRush", "Midas",
+    "BloodPact", "GreedyFoes",
+}
+
+local lootPriority = {
+    "Midas", "Treasure", "GreedyFoes", "GoldRush", "Awakening", "GlassCannon",
+    "Blades", "Frenzy", "IronWall", "SecondWind", "CritEye", "BossSlayer",
+    "Overcharge", "BloodPact",
+}
+
+local function chooseCard(options)
+    if type(options) ~= "table" then
+        return nil
+    end
+    local priority = State.towerMode == "Loot" and lootPriority or progresoPriority
+    local set = {}
+    for _, id in ipairs(options) do
+        set[id] = true
+    end
+    for _, id in ipairs(priority) do
+        if set[id] then
+            return id
+        end
+    end
+    return options[1]
+end
+
+Remotes.TowerEvent.OnClientEvent:Connect(function(kind, data)
+    if kind == "Cards" and Toggles.AutoTower and Toggles.AutoTower.Value and type(data) == "table" then
+        local pick = chooseCard(data.Options)
+        if pick then
+            task.delay(0.5, function()
+                if Toggles.AutoTower and Toggles.AutoTower.Value then
+                    Remotes.TowerAction:FireServer("Pick", pick)
+                end
+            end)
+        end
+    elseif kind == "End" and type(data) == "table" then
+        setLast(("Tower ended on floor %s"):format(tostring(data.Floor or 0)))
+    end
+end)
+
+-- ui: farm ----------------------------------------------------------------
+
+local FarmLeft = Tabs.Farm:AddLeftGroupbox("Progression")
+local FarmRight = Tabs.Farm:AddRightGroupbox("Game automation")
+local FarmStatus = Tabs.Farm:AddRightGroupbox("Status")
+
+FarmLeft:AddToggle("AutoGrade", {
+    Text = "Auto Grade Up",
+    Default = false,
+    Tooltip = "Grades up when Yen reaches the cost. Only resets Yen.",
+    Callback = function(v)
+        setLast(v and "Auto Grade on." or "Auto Grade off.")
+    end,
+})
+
+FarmLeft:AddToggle("AutoUpgrades", {
+    Text = "Auto buy upgrades",
+    Default = false,
+    Tooltip = "Buys the cheapest affordable upgrade.",
+})
+
+FarmLeft:AddToggle("AutoGemTree", {
+    Text = "Auto Gem Tree",
+    Default = false,
+    Tooltip = "Spends Grade Gems on the cheapest available node.",
+})
+
+FarmLeft:AddToggle("AutoLuckTree", {
+    Text = "Auto Luck Tree",
+    Default = false,
+    Tooltip = "Buys luck nodes with Yen.",
+})
+
+FarmLeft:AddToggle("AutoEquipBest", {
+    Text = "Auto Equip Best",
+    Default = false,
+    Tooltip = "Equips the best units every 20 seconds.",
+})
+
+FarmLeft:AddDivider()
+
+FarmLeft:AddButton({
+    Text = "Grade Up now",
+    DoubleClick = true,
+    Tooltip = "Double click. Make sure you want to reset Yen.",
+    Func = function()
+        task.spawn(function()
+            tryGradeUp(true)
+        end)
+    end,
+})
+
+FarmLeft:AddButton({
+    Text = "Equip best now",
+    Func = function()
+        task.spawn(function()
+            if equipBest() then
+                notify("Equip Best", "Units equipped.")
+            else
+                notify("Equip Best", "Equip failed.")
+            end
+        end)
+    end,
+})
+
+FarmRight:AddToggle("GameAutoRoll", {
+    Text = "Auto Roll",
+    Default = LocalPlayer:GetAttribute("AutoRoll") ~= false,
+    Callback = function(v)
+        pcall(function()
+            Remotes.SetAutoRoll:FireServer(v)
+        end)
+        LocalPlayer:SetAttribute("AutoRoll", v)
+    end,
+})
+
+FarmRight:AddToggle("GameAutoStart", {
+    Text = "Auto Start",
+    Default = Settings.Get("AutoStart") == true,
+    Callback = function(v)
+        Settings.Set("AutoStart", v)
+    end,
+})
+
+FarmRight:AddToggle("GameAutoSell", {
+    Text = "Auto Sell",
+    Default = Settings.Get("AutoSell") == true,
+    Callback = function(v)
+        Settings.Set("AutoSell", v)
+    end,
+})
+
+FarmRight:AddToggle("GameAutoRift", {
+    Text = "Auto Rift",
+    Default = Settings.Get("AutoRift") == true,
+    Tooltip = "Native rift repeat after it ends.",
+    Callback = function(v)
+        Settings.Set("AutoRift", v)
+    end,
+})
+
+FarmRight:AddToggle("GameAutoReplay", {
+    Text = "Auto Replay Raid",
+    Default = Settings.Get("AutoReplay") == true,
+    Callback = function(v)
+        Settings.Set("AutoReplay", v)
+    end,
+})
+
+FarmRight:AddToggle("AutoEvent", {
+    Text = "Auto Event",
+    Default = false,
+    Tooltip = "Collects Santa gifts and giant gift drops during the Christmas event.",
+})
+
+FarmStatus:AddLabel("Ready.", true, "FarmStatus")
+
+-- ui: rewards -------------------------------------------------------------
+
+local RewardsLeft = Tabs.Rewards:AddLeftGroupbox("Rewards")
+local RewardsRight = Tabs.Rewards:AddRightGroupbox("Codes")
+
+RewardsLeft:AddToggle("AutoDaily", {
+    Text = "Auto Daily",
+    Default = false,
+    Tooltip = "Claims the daily reward when ready.",
+})
+
+RewardsLeft:AddToggle("AutoAdvent", {
+    Text = "Auto Advent",
+    Default = false,
+})
+
+RewardsLeft:AddToggle("AutoBattlePass", {
+    Text = "Auto Battle Pass",
+    Default = false,
+    Tooltip = "Claims all available pass rewards.",
+})
+
+RewardsLeft:AddDivider()
+
+RewardsLeft:AddButton({
+    Text = "Claim all now",
+    Func = function()
+        task.spawn(function()
+            claimAll(true)
+        end)
+    end,
+})
+
+RewardsLeft:AddLabel("-", true, "RewardStatus")
+
+RewardsRight:AddToggle("AutoCodes", {
+    Text = "Auto codes",
+    Default = true,
+    Tooltip = "Redeems every known code once, spaced out to avoid the rate limit.",
+})
+
+RewardsRight:AddButton({
+    Text = "Claim codes now",
+    Func = function()
+        task.spawn(function()
+            redeemCodes(true)
+        end)
+    end,
+})
+
+RewardsRight:AddButton({
+    Text = "Copy group link",
+    Func = function()
+        pcall(function()
+            setclipboard(CODE_GROUP_URL)
+        end)
+        notify("Codes", "Group link copied.")
+    end,
+})
+
+RewardsRight:AddLabel("Codes: -", true, "CodesStatus")
+
+RewardsRight:AddLabel("Codes are group locked. Join Icathia Studios and favorite the game.", true)
+
+-- ui: dungeons ------------------------------------------------------------
+
+local DungeonLeft = Tabs.Dungeons:AddLeftGroupbox("Tower")
+local DungeonRight = Tabs.Dungeons:AddRightGroupbox("Rift")
+local DungeonRight2 = Tabs.Dungeons:AddRightGroupbox("Raid")
+
+DungeonLeft:AddLabel("Tower: -", true, "TowerInfo")
+
+DungeonLeft:AddToggle("AutoTower", {
+    Text = "Auto Tower",
+    Default = false,
+    Tooltip = "Enters when the door opens and picks cards automatically.",
+})
+
+DungeonLeft:AddDropdown("TowerMode", {
+    Values = { "Progress", "Loot" },
+    Default = "Progress",
+    Text = "Card mode",
+    Tooltip = "Progress prioritizes damage. Loot prioritizes drops.",
+    Callback = function(v)
+        -- Older configs saved the Spanish value; normalize either way.
+        State.towerMode = (v == "Loot") and "Loot" or "Progress"
+    end,
+})
+
+DungeonLeft:AddLabel("Only enters while the door is open. Does not force schedules.", true)
+
+DungeonRight:AddLabel("Rift: -", true, "RiftInfo")
+
+DungeonRight:AddToggle("AutoRift", {
+    Text = "Auto Rift",
+    Default = false,
+    Tooltip = "Opens the cycle rift, joins the lobby and starts the run. Spends keys.",
+})
+
+DungeonRight:AddDropdown("RiftPick", {
+    Values = { "Shibuya", "SoulSociety", "MadTitan" },
+    Default = "Shibuya",
+    Text = "Rift (fallback)",
+    Tooltip = "Only used if the cycle returns no rift.",
+    Callback = function(v)
+        State.riftPick = v
+    end,
+})
+
+DungeonRight:AddLabel("Spends your keys. Mad Titan needs 6 Infinity Stones.", true)
+
+DungeonRight2:AddLabel("Raid: -", true, "RaidInfo")
+
+DungeonRight2:AddToggle("AutoRaid", {
+    Text = "Auto Raid",
+    Default = false,
+    Tooltip = "Creates the party and starts the raid instantly. Ignores schedule.",
+})
+
+DungeonRight2:AddDropdown("RaidBoss", {
+    Values = { "Zuman", "Sokina", "Dragon", "Jigris" },
+    Default = "Zuman",
+    Text = "Boss",
+    Callback = function(v)
+        State.raidBoss = v
+    end,
+})
+
+DungeonRight2:AddDropdown("RaidDiff", {
+    Values = { "Medium", "Hard", "Extreme" },
+    Default = "Medium",
+    Text = "Difficulty",
+    Callback = function(v)
+        State.raidDiff = v
+    end,
+})
+
+-- ui: units ---------------------------------------------------------------
+
+local UnitsTab = Tabs.Units
+local FusionGroup = UnitsTab:AddLeftGroupbox("Fusion")
+local EvolveGroup = UnitsTab:AddRightGroupbox("Evolve")
+
+local function unitChoices()
+    local p = profile()
+    local out = {}
+    for _, u in ipairs((p and p.Inventory) or {}) do
+        if u.Id and u.Name then
+            out[u.Id] = ("%s | %s | Lv %s"):format(tostring(u.Name), tostring(u.Grade or "-"), tostring(u.Level or "?"))
+        end
+    end
+    if next(out) == nil then
+        out[""] = "No units"
+    end
+    return out
+end
+
+local initialUnits = unitChoices()
+local firstUnit = next(initialUnits)
+
+FusionGroup:AddDropdown("FuseUnit1", {
+    Values = initialUnits,
+    Default = firstUnit,
+    Searchable = true,
+    MaxVisibleDropdownItems = 12,
+    Text = "Unit 1",
+})
+
+FusionGroup:AddDropdown("FuseUnit2", {
+    Values = initialUnits,
+    Default = firstUnit,
+    Searchable = true,
+    MaxVisibleDropdownItems = 12,
+    Text = "Unit 2",
+})
+
+FusionGroup:AddDropdown("FuseUnit3", {
+    Values = initialUnits,
+    Default = firstUnit,
+    Searchable = true,
+    MaxVisibleDropdownItems = 12,
+    Text = "Unit 3",
+})
+
+FusionGroup:AddLabel("Preview: -", true, "FuseResult")
+
+FusionGroup:AddButton({
+    Text = "Refresh list",
+    Func = function()
+        local choices = unitChoices()
+        for _, index in ipairs({ "FuseUnit1", "FuseUnit2", "FuseUnit3", "EvoUnit" }) do
+            local dd = Options[index]
+            if dd then
+                pcall(function()
+                    dd:SetValues(choices)
+                end)
+                if choices[dd.Value] == nil then
+                    local first = next(choices)
+                    pcall(function()
+                        dd:SetValue(first)
+                    end)
+                end
+            end
+        end
+        notify("Units", "List refreshed.")
+    end,
+})
+
+FusionGroup:AddButton({
+    Text = "Preview fusion",
+    Func = function()
+        task.spawn(function()
+            local ids = {}
+            for _, index in ipairs({ "FuseUnit1", "FuseUnit2", "FuseUnit3" }) do
+                local dd = Options[index]
+                local value = dd and dd.Value
+                if not value or value == "" then
+                    notify("Fusion", "Select 3 units.")
+                    return
+                end
+                ids[#ids + 1] = value
+            end
+            local ok, result = pcall(function()
+                return Remotes.FusionAction:InvokeServer("Preview", ids)
+            end)
+            if ok and type(result) == "table" then
+                local low = result.Low or result.Target or 0
+                local high = result.High or result.Target or 0
+                setLabel("FuseResult", ("Total %s | New %s-%s | Cost %s"):format(
+                    short(result.Total),
+                    short(low),
+                    short(high),
+                    result.Cost and short(result.Cost) or "0"
+                ))
+            else
+                setLabel("FuseResult", "Preview failed: " .. tostring(result))
+            end
+        end)
+    end,
+})
+
+FusionGroup:AddButton({
+    Text = "Fuse (double click)",
+    DoubleClick = true,
+    Func = function()
+        task.spawn(function()
+            local ids = {}
+            for _, index in ipairs({ "FuseUnit1", "FuseUnit2", "FuseUnit3" }) do
+                local dd = Options[index]
+                local value = dd and dd.Value
+                if not value or value == "" then
+                    notify("Fusion", "Select 3 units.")
+                    return
+                end
+                ids[#ids + 1] = value
+            end
+            local ok, success, result = pcall(function()
+                return Remotes.FusionAction:InvokeServer("Fuse", ids)
+            end)
+            if ok and success then
+                local name = type(result) == "table" and result.Unit and result.Unit.Name or "ok"
+                notify("Fusion", "Unit created: " .. tostring(name), 5)
+                setLast("Fusion: " .. tostring(name))
+            else
+                notify("Fusion", "Failed: " .. tostring(result))
+            end
+        end)
+    end,
+})
+
+EvolveGroup:AddDropdown("EvoUnit", {
+    Values = initialUnits,
+    Default = firstUnit,
+    Searchable = true,
+    MaxVisibleDropdownItems = 12,
+    Text = "Unit",
+})
+
+EvolveGroup:AddLabel("Preview: -", true, "EvoResult")
+
+EvolveGroup:AddButton({
+    Text = "Preview evolution",
+    Func = function()
+        task.spawn(function()
+            local dd = Options.EvoUnit
+            local id = dd and dd.Value
+            if not id or id == "" then
+                notify("Evolve", "Select a unit.")
+                return
+            end
+            local ok, result = pcall(function()
+                return Remotes.EvolveAction:InvokeServer("Preview", id)
+            end)
+            if ok and type(result) == "table" then
+                if result.CopyId then
+                    setLabel("EvoResult", "Ready: you have a copy to evolve.")
+                else
+                    setLabel("EvoResult", "Missing one copy of the unit.")
+                end
+            else
+                setLabel("EvoResult", "Preview failed: " .. tostring(result))
+            end
+        end)
+    end,
+})
+
+EvolveGroup:AddButton({
+    Text = "Evolve (double click)",
+    DoubleClick = true,
+    Func = function()
+        task.spawn(function()
+            local dd = Options.EvoUnit
+            local id = dd and dd.Value
+            if not id or id == "" then
+                notify("Evolve", "Select a unit.")
+                return
+            end
+            local ok, success, msg = pcall(function()
+                return Remotes.EvolveAction:InvokeServer("Evolve", id)
+            end)
+            if ok and success then
+                notify("Evolve", "Evolution complete.", 5)
+                setLast("Evolve complete.")
+            else
+                notify("Evolve", "Failed: " .. tostring(msg))
+            end
+        end)
+    end,
+})
+
+EvolveGroup:AddLabel("Fusion and evolve consume units. Double click to confirm.", true)
+
+-- ui: info ----------------------------------------------------------------
+
+local InfoLeft = Tabs.Info:AddLeftGroupbox("Profile")
+local InfoRight = Tabs.Info:AddRightGroupbox("Timers")
+
+InfoLeft:AddStatGrid("ProfileStats", {
+    Columns = 3,
+    Items = {
+        { Value = "-", Text = "Grade" },
+        { Value = "-", Text = "Yen" },
+        { Value = "-", Text = "Gems" },
+        { Value = "-", Text = "BP XP" },
+        { Value = "-", Text = "Tower Best" },
+        { Value = "-", Text = "Units" },
+        { Value = "-", Text = "Upgrades" },
+        { Value = "-", Text = "Gem Tree" },
+        { Value = "-", Text = "Luck Tree" },
+    },
+})
+
+InfoRight:AddLabel("Tower: -", true, "InfoTower")
+InfoRight:AddLabel("Rift: -", true, "InfoRift")
+InfoRight:AddLabel("Raid: -", true, "InfoRaid")
+InfoRight:AddLabel("State: -", true, "InfoState")
+
+InfoRight:AddDivider()
+InfoRight:AddLabel("Config is saved from UI Settings.", true)
+
+-- automation loop ---------------------------------------------------------
+
+local myGen = gen
+local bootAt = os.clock() + 5
+local nextGrade, nextUpgrade, nextGem, nextLuck, nextEquip = bootAt, bootAt, bootAt, bootAt, bootAt
+local nextClaim = bootAt
+local nextCodes = bootAt + 6
+local nextAutoStart = bootAt
+local nextEvent = bootAt
+local stalledTicks = 0
+local nextTower, nextRift, nextRaid = bootAt, bootAt, bootAt
+local riftStarted = false
+
+task.spawn(function()
+    while gen == myGen and not Library.Unloaded do
+        local now = os.clock()
+        local tv = function(name)
+            local t = Toggles[name]
+            return t ~= nil and t.Value == true
+        end
+
+        if tv("AutoCodes") and now >= nextCodes then
+            nextCodes = now + 15
+            redeemCodes(false)
+        end
+
+        if tv("AutoGrade") and now >= nextGrade then
+            nextGrade = now + 3
+            tryGradeUp(false)
+        end
+
+        if tv("AutoUpgrades") and now >= nextUpgrade then
+            nextUpgrade = now + 2.5
+            buyUpgrades()
+        end
+
+        if tv("AutoGemTree") and now >= nextGem then
+            nextGem = now + 2.5
+            buyGemTree()
+        end
+
+        if tv("AutoLuckTree") and now >= nextLuck then
+            nextLuck = now + 2.5
+            buyLuckTree()
+        end
+
+        if tv("AutoEquipBest") and now >= nextEquip then
+            nextEquip = now + 20
+            equipBest()
+        end
+
+        if now >= nextClaim then
+            nextClaim = now + 5
+            if tv("AutoDaily") and attr("DailyReady", false) then
+                pcall(function()
+                    Remotes.DailyAction:InvokeServer("Claim")
+                end)
+            end
+            if tv("AutoAdvent") and attr("AdventReady", false) then
+                pcall(function()
+                    Remotes.AdventAction:InvokeServer("Claim")
+                end)
+            end
+            if tv("AutoBattlePass") and attr("BPReady", false) then
+                pcall(function()
+                    Remotes.BattlePassAction:InvokeServer("ClaimAll")
+                end)
+            end
+        end
+
+        if tv("AutoEvent") and now >= nextEvent then
+            nextEvent = now + 0.4
+            if idle() then
+                local char = LocalPlayer.Character
+                local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                if hrp then
+                    local prompt, pos = nearestEventPrompt(hrp)
+                    if prompt and pos then
+                        if (hrp.Position - pos).Magnitude > 7 then
+                            pcall(function()
+                                hrp.CFrame = CFrame.new(pos + Vector3.new(0, 4, 0))
+                            end)
+                        end
+                        pcall(fireproximityprompt, prompt)
+                    elseif workspace:GetAttribute("XmasActive") == "Gift" then
+                        local gift = workspace:FindFirstChild("GiantGift")
+                        if gift then
+                            local gpos = gift:GetPivot().Position
+                            if (hrp.Position - gpos).Magnitude > 26 then
+                                pcall(function()
+                                    hrp.CFrame = CFrame.new(gpos + Vector3.new(0, 6, 22))
+                                end)
+                            end
+                            local click = gift:FindFirstChildWhichIsA("ClickDetector", true)
+                            if click then
+                                pcall(fireclickdetector, click)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        -- The native Auto Start only kicks once on load and when the setting
+        -- flips, so returning from a dungeon can leave the wave stopped.
+        if Settings.Get("AutoStart") == true then
+            local waveActive = LocalPlayer:GetAttribute("WaveActive") == true
+            local busy = LocalPlayer:GetAttribute("TowerState")
+                or LocalPlayer:GetAttribute("RiftState")
+                or LocalPlayer:GetAttribute("RaidState")
+            if waveActive or busy then
+                stalledTicks = 0
+            else
+                stalledTicks = stalledTicks + 1
+                if stalledTicks >= 4 and now >= nextAutoStart then
+                    nextAutoStart = now + 5
+                    local p = profile()
+                    if p and p.Equipped and #p.Equipped > 0 then
+                        local cp = WavesInfo.BestCheckpoint(LocalPlayer:GetAttribute("LevelWave") or 0)
+                        pcall(function()
+                            Remotes.WaveControl:FireServer("Start", cp)
+                        end)
+                    end
+                end
+            end
+        else
+            stalledTicks = 0
+        end
+
+        if tv("AutoTower") and idle() then
+            local open = towerState()
+            if open and now >= nextTower then
+                nextTower = now + 20
+                task.spawn(function()
+                    -- The server ignores Join unless the character is at the door,
+                    -- so move to the Hub door first. Door: Map.Hub.Tower.DungeonDoor
+                    pcall(function()
+                        local hub = workspace.Map and workspace.Map:FindFirstChild("Hub")
+                        local tower = hub and hub:FindFirstChild("Tower")
+                        local door = tower and tower:FindFirstChild("DungeonDoor")
+                        local char = LocalPlayer.Character
+                        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                        if door and door:IsA("BasePart") and hrp then
+                            if (hrp.Position - door.Position).Magnitude > 25 then
+                                hrp.CFrame = CFrame.new(door.Position + Vector3.new(0, 4, 8))
+                                task.wait(0.8)
+                            end
+                        end
+                    end)
+                    pcall(function()
+                        Remotes.TowerAction:FireServer("Join")
+                    end)
+                end)
+                setLast("Joining Tower.")
+            end
+        end
+
+        if tv("AutoRift") then
+            if now >= nextRift then
+                nextRift = now + 10
+                local running = workspace:GetAttribute("RiftRunning")
+                if running == 1 or running == true then
+                    if idle() then
+                        setLast("Server rift running: " .. tostring(workspace:GetAttribute("RiftId")))
+                    end
+                elseif idle() then
+                    task.spawn(function()
+                        -- The server opens the rift for the current cycle, so read
+                        -- RiftInfo.State before falling back to the dropdown.
+                        local okState, _, _, cycleRift = pcall(RiftInfo.State)
+                        local pick = (okState and type(cycleRift) == "table" and cycleRift)
+                            or RiftInfo.ById[State.riftPick]
+                            or RiftInfo.Rifts[1]
+                        local target = nil
+
+                        -- Join any lobby already open before spending keys.
+                        if workspace:GetAttribute("RiftOpen_" .. pick.Id) then
+                            target = pick
+                        else
+                            for _, r in ipairs(RiftInfo.Rifts) do
+                                if workspace:GetAttribute("RiftOpen_" .. r.Id) then
+                                    target = r
+                                    break
+                                end
+                            end
+                        end
+
+                        pcall(goToRiftPortal)
+
+                        if target then
+                            pcall(function()
+                                Remotes.RiftAction:FireServer("Join", target.Id)
+                            end)
+                            setLast("Joining " .. target.Name)
+                            return
+                        end
+
+                        local p = profile()
+                        local bag = (p and p.Bag) or {}
+                        local canOpen, have, need = RiftInfo.CanOpen(pick, bag)
+                        if canOpen then
+                            pcall(function()
+                                Remotes.RiftAction:FireServer("Open", pick.Id)
+                            end)
+                            setLast("Opening " .. pick.Name)
+                        else
+                            setLast(("No keys for %s (%s/%s)"):format(
+                                pick.Name, tostring(have or 0), tostring(need or 0)))
+                        end
+                    end)
+                end
+            end
+
+            if LocalPlayer:GetAttribute("RiftState") == "Lobby" and LocalPlayer:GetAttribute("RiftOwner") then
+                if not riftStarted then
+                    riftStarted = true
+                    task.delay(0.8, function()
+                        if gen == myGen and tv("AutoRift") and LocalPlayer:GetAttribute("RiftState") == "Lobby" then
+                            pcall(function()
+                                Remotes.RiftAction:FireServer("Start")
+                            end)
+                            setLast("Rift started.")
+                            -- If the lobby is still up after the kick, allow a retry.
+                            task.delay(2, function()
+                                if gen == myGen and tv("AutoRift")
+                                    and LocalPlayer:GetAttribute("RiftState") == "Lobby" then
+                                    riftStarted = false
+                                    nextRift = os.clock() + 2
+                                end
+                            end)
+                        end
+                    end)
+                end
+            elseif LocalPlayer:GetAttribute("RiftState") ~= "Lobby" then
+                riftStarted = false
+            end
+        end
+
+        if tv("AutoRaid") and idle() and now >= nextRaid then
+            nextRaid = now + 2
+            task.spawn(function()
+                pcall(goToRaidPortal)
+
+                -- No schedule and no portal window: create at the portal and
+                -- start straight away. Retries stay short; "Slow down!" is
+                -- just the server asking for a beat, not a cooldown.
+                local ok, created, msg = pcall(function()
+                    return Remotes.RaidParty:InvokeServer("Create", State.raidBoss, State.raidDiff)
+                end)
+
+                if not ok or not created then
+                    local text = tostring(msg or ""):lower()
+
+                    if text:find("slow") then
+                        setLast("Raid Create: slow down, retrying.")
+                        nextRaid = os.clock() + 2
+                        return
+                    end
+
+                    local okGet, getSuccess, data = pcall(function()
+                        return Remotes.RaidParty:InvokeServer("Get", nil, nil)
+                    end)
+                    local party = okGet and getSuccess and type(data) == "table" and data.Party or nil
+
+                    if party then
+                        if party.InRaid then
+                            setLast("Raid in progress.")
+                        elseif party.Leader == LocalPlayer.UserId then
+                            local ok2, started, msg2 = pcall(function()
+                                return Remotes.RaidParty:InvokeServer("Start", nil, nil)
+                            end)
+                            if ok2 and started then
+                                setLast(("Raid started: %s"):format(tostring(party.Boss or State.raidBoss)))
+                            else
+                                setLast("Raid Start: " .. tostring(msg2))
+                            end
+                        else
+                            setLast("In party, waiting for the leader.")
+                        end
+                    else
+                        setLast("Raid Create failed: " .. tostring(msg))
+                    end
+                    return
+                end
+
+                setLast(("Party created: %s %s"):format(State.raidBoss, State.raidDiff))
+                task.wait(0.5)
+                local ok4, started2, msg4 = pcall(function()
+                    return Remotes.RaidParty:InvokeServer("Start", nil, nil)
+                end)
+                if ok4 and started2 then
+                    setLast(("Raid started: %s %s"):format(State.raidBoss, State.raidDiff))
+                else
+                    setLast("Raid Start failed: " .. tostring(msg4))
+                end
+            end)
+        end
+
+        task.wait(0.5)
+    end
+end)
+
+-- ui refresh --------------------------------------------------------------
+
+task.spawn(function()
+    while gen == myGen and not Library.Unloaded do
+        local p = profile()
+
+        setLabel("FarmStatus", ("Grade %s  |  Yen %s  |  Gems %s  |  %s"):format(
+            tostring(attr("Prestige", 0)),
+            short(coins()),
+            short(gems()),
+            State.lastAction
+        ))
+
+        setLabel("RewardStatus", ("Daily: %s  |  Advent: %s  |  BP: %s"):format(
+            attr("DailyReady", false) and "ready" or "waiting",
+            attr("AdventReady", false) and "ready" or "waiting",
+            attr("BPReady", false) and "ready" or "waiting"
+        ))
+
+        setLabel("CodesStatus", ("Codes: %d/%d claimed  |  %s"):format(
+            #gameCodes - codePendingCount(),
+            #gameCodes,
+            codeRun.running and "redeeming" or codeRun.status
+        ))
+
+        local tOpen, tLeft = towerState()
+        setLabel("TowerInfo", ("Tower: %s  |  %s  |  %s  |  floor %s  |  best %s"):format(
+            tOpen and "OPEN" or "closed",
+            clock(tLeft),
+            tostring(LocalPlayer:GetAttribute("TowerState") or "idle"),
+            tostring(attr("TowerFloor", 0)),
+            tostring(attr("TowerBest", 0))
+        ))
+
+        local rOpen, rLeft = riftState()
+        setLabel("RiftInfo", ("Rift: %s  |  %s  |  %s  |  Shibuya %s  Soul %s"):format(
+            rOpen and "OPEN" or "closed",
+            clock(rLeft),
+            tostring(LocalPlayer:GetAttribute("RiftState") or "idle"),
+            tostring((p and p.Bag and p.Bag["Shibuya Key"]) or 0),
+            tostring((p and p.Bag and p.Bag["Soul Key"]) or 0)
+        ))
+
+        local dOpen, dLeft = raidState()
+        setLabel("RaidInfo", ("Party: %s %s  |  %s  |  portal %s %s"):format(
+            State.raidBoss,
+            State.raidDiff,
+            tostring(LocalPlayer:GetAttribute("RaidState") or "idle"),
+            dOpen and "open" or "closed",
+            clock(dLeft)
+        ))
+
+        setLabel("InfoTower", ("Tower: %s  %s"):format(tOpen and "open" or "closed", clock(tLeft)))
+        setLabel("InfoRift", ("Rift: %s  %s"):format(rOpen and "open" or "closed", clock(rLeft)))
+        setLabel("InfoRaid", ("Raid: %s  %s"):format(dOpen and "open" or "closed", clock(dLeft)))
+        setLabel("InfoState", ("Tower %s  |  Rift %s  |  Raid %s"):format(
+            tostring(LocalPlayer:GetAttribute("TowerState") or "-"),
+            tostring(LocalPlayer:GetAttribute("RiftState") or "-"),
+            tostring(LocalPlayer:GetAttribute("RaidState") or "-")
+        ))
+
+        local stats = Library.Labels.ProfileStats
+        if stats then
+            local up, gemCount, luckCount = 0, 0, 0
+            if p then
+                for _ in pairs(p.Upgrades or {}) do up = up + 1 end
+                for _ in pairs(p.GemTree or {}) do gemCount = gemCount + 1 end
+                for _ in pairs(p.LuckTree or {}) do luckCount = luckCount + 1 end
+            end
+            pcall(function()
+                stats:SetValue("Grade", tostring(attr("Prestige", 0)))
+                stats:SetValue("Yen", short(coins()))
+                stats:SetValue("Gems", short(gems()))
+                stats:SetValue("BP XP", short(attr("BPXP", 0)))
+                stats:SetValue("Tower Best", tostring(attr("TowerBest", 0)))
+                stats:SetValue("Units", tostring(p and p.Inventory and #p.Inventory or 0))
+                stats:SetValue("Upgrades", tostring(up))
+                stats:SetValue("Gem Tree", tostring(gemCount))
+                stats:SetValue("Luck Tree", tostring(luckCount))
+            end)
+        end
+
+        task.wait(1)
+    end
+end)
+
+-- ui settings -------------------------------------------------------------
+
+local MenuGroup = Tabs["UI Settings"]:AddLeftGroupbox("Menu", "wrench")
+
+MenuGroup:AddToggle("ShowCustomCursor", {
+    Text = "Custom Cursor",
+    Default = Library.ShowCustomCursor,
+    Callback = function(v)
+        Library.ShowCustomCursor = v
+    end,
+})
+
+MenuGroup:AddToggle("AlwaysOnTop", {
+    Text = "Always On Top",
+    Default = Window.AlwaysOnTop,
+    Callback = function(v)
+        Window:SetAlwaysOnTop(v)
+    end,
+})
+
+MenuGroup:AddToggle("SnowEffect", {
+    Text = "Snow Background",
+    Default = true,
+    Callback = function(v)
+        if Window.SetSnowEnabled then
+            Window:SetSnowEnabled(v)
+        end
+    end,
+})
+
+MenuGroup:AddDropdown("NotificationSide", {
+    Values = { "Left", "Right" },
+    Default = "Right",
+    Text = "Notification Side",
+    Callback = function(v)
+        Library:SetNotifySide(v)
+    end,
+})
+
+MenuGroup:AddDropdown("DPIDropdown", {
+    Values = { "50%", "75%", "100%", "125%", "150%", "175%", "200%" },
+    Default = "100%",
+    Text = "DPI Scale",
+    Callback = function(v)
+        local cleaned = tostring(v or "100%"):gsub("%%", "")
+        Library:SetDPIScale(tonumber(cleaned) or 100)
+    end,
+})
+
+MenuGroup:AddSlider("UICornerSlider", {
+    Text = "Corner Radius",
+    Default = Library.CornerRadius,
+    Min = 0,
+    Max = 20,
+    Rounding = 0,
+    Callback = function(v)
+        Window:SetCornerRadius(v)
+    end,
+})
+
+MenuGroup:AddDivider()
+MenuGroup:AddLabel("Menu bind")
+    :AddKeyPicker("MenuKeybind", { Default = "RightShift", NoUI = true, Text = "Menu keybind" })
+
+MenuGroup:AddButton({
+    Text = "Unload",
+    Func = function()
+        Library:Unload()
+    end,
+})
+
+Library.ToggleKeybind = Options.MenuKeybind
+
+-- managers ---------------------------------------------------------------
+
+ThemeManager:SetLibrary(Library)
+SaveManager:SetLibrary(Library)
+
+if SaveManager.Ignore then
+    for _, key in {
+        "BackgroundColor", "MainColor", "AccentColor", "OutlineColor",
+        "FontColor", "FontFace", "BackgroundImage",
+        "ThemeManager_ThemeList", "ThemeManager_CustomThemeList",
+        "ThemeManager_CustomThemeName", "ThemeManager_ThemeJSON",
+    } do
+        SaveManager.Ignore[key] = nil
+    end
+end
+
+SaveManager:SetIgnoreIndexes({ "MenuKeybind" })
+
+ThemeManager:SetFolder("AnimeCardsX")
+SaveManager:SetFolder("AnimeCardsX/Place140602674623653")
+
+SaveManager:BuildConfigSection(Tabs["UI Settings"])
+ThemeManager:ApplyToTab(Tabs["UI Settings"])
+
+SaveManager:LoadAutoloadConfig()
+
+task.defer(function()
+    local dpi = Options.DPIDropdown and Options.DPIDropdown.Value
+    if typeof(dpi) == "table" then
+        for k, v in pairs(dpi) do
+            if v == true then
+                dpi = k
+                break
+            elseif typeof(k) == "number" then
+                dpi = v
+                break
+            end
+        end
+    end
+    if typeof(dpi) == "string" then
+        Library:SetDPIScale(tonumber((dpi:gsub("%%", ""))) or 100)
+    elseif typeof(dpi) == "number" then
+        Library:SetDPIScale(dpi)
+    end
+
+    if Window.SetSnowEnabled then
+        local snowOn = true
+        if Toggles and Toggles.SnowEffect then
+            snowOn = Toggles.SnowEffect.Value == true
+        end
+        Window:SetSnowEnabled(false)
+        task.wait()
+        Window:SetSnowEnabled(snowOn)
+    end
+end)
+
+Library:OnUnload(function()
+    gen = gen + 1
+end)
+
+notify("Anime Cards X", "Hub loaded. Everything off by default.", 5)
