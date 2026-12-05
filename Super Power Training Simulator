@@ -85,9 +85,15 @@ local State = {
     WeightMode = nil,
     WeightCheckedAt = 0,
     WeightOwned = false,
+    SphereAt = 0,
+    BulletAt = 0,
+    BulletSide = 1,
+    SphereShots = 0,
+    BulletShots = 0,
 }
 
 getgenv().ZEX_PWT_STATE = State
+getgenv().ZEX_PWT_TOGGLES = Toggles
 
 local function fire(payload)
     if Remote then
@@ -872,6 +878,12 @@ FarmControls:AddToggle("AutoKill", {
     Text = "Auto Kill",
     Tooltip = "Teleports to a monster, punches it, repeats.",
     Default = false,
+})
+
+FarmControls:AddToggle("AutoAbilities", {
+    Text = "Auto Abilities (R + F)",
+    Tooltip = "Fires Sphere Punch (R) and Bullet Punch (F) on cooldown at the farm target.",
+    Default = true,
 })
 
 local ENEMY_ZONE_ORDER = { "nearest" }
@@ -1715,6 +1727,55 @@ task.spawn(function()
                 end
             end)
             task.wait(tonumber(Options.FarmDelay.Value) or 0.55)
+        end
+    end
+end)
+
+-- R / F abilities: the same payloads the client sends from Use_SpherePunch
+-- and Use_BulletPunch, aimed at the current farm target. Cooldowns mirror the
+-- client (x2SkillSpeed halves them); unlocks come from the live save.
+task.spawn(function()
+    while State.Running do
+        local enabled = Toggles.AutoKill and Toggles.AutoKill.Value
+            and Toggles.AutoAbilities and Toggles.AutoAbilities.Value
+        local target = State.FarmTarget
+
+        if not enabled or not target or not target.Parent then
+            task.wait(0.2)
+        else
+            pcall(function()
+                local mrp = target:FindFirstChild("HumanoidRootPart")
+                local mhum = target:FindFirstChildOfClass("Humanoid")
+                local hum = getHum()
+                if not (mrp and mhum and mhum.Health > 0) or not (hum and hum.Health > 0) then
+                    return
+                end
+
+                local data = clientData()
+                local levels = data and data.Skill_LVLs or {}
+                local quest = mainQuestNo() or 0
+                local fs = statValue("FSTxt")
+                local x2 = data and data.Inventory and data.Inventory.x2SkillSpeed
+                local now = os.clock()
+                local aim = mrp.Position
+
+                if (levels.SpherePunch or 0) > 0 and quest >= 5 and fs >= 1000
+                    and now - (State.SphereAt or 0) >= (x2 and 0.5 or 1) then
+                    State.SphereAt = now
+                    State.SphereShots = (State.SphereShots or 0) + 1
+                    fire({ "Skill_SpherePunch", aim })
+                end
+
+                if (levels.BulletPunch or 0) > 0 and quest >= 11 and fs >= 100000
+                    and now - (State.BulletAt or 0) >= (x2 and 0.25 or 0.5) then
+                    State.BulletAt = now
+                    State.BulletShots = (State.BulletShots or 0) + 1
+                    local side = (State.BulletSide or 1) > 0 and "Right" or "Left"
+                    State.BulletSide = -(State.BulletSide or 1)
+                    fire({ "Skill_BulletPunch", side, aim })
+                end
+            end)
+            task.wait(0.05)
         end
     end
 end)
